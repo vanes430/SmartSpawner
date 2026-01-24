@@ -27,9 +27,9 @@ softdepend:
   - Towny
   - SimpleClaimSystem
   - RedProtect
-  - minePlots
   - PlotSquared
   - Residence
+  - HuskClaims
 
   # World Management Plugins
   - Multiverse-Core

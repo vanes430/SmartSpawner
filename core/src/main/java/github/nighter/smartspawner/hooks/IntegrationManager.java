@@ -31,11 +31,11 @@ public class IntegrationManager {
     private boolean hasBentoBox = false;
     private boolean hasSimpleClaimSystem = false;
     private boolean hasRedProtect = false;
-    private boolean hasMinePlots = false;
     private boolean hasMythicMobs = false;
     private boolean hasIridiumSkyblock = false;
     private boolean hasPlotSquared = false;
     private boolean hasResidence = false;
+    private boolean hasHuskClaims = false;
 
     // Integration plugin flags
     private boolean hasAuraSkills = false;
@@ -108,11 +108,6 @@ public class IntegrationManager {
             return pRP != null && pRP.isEnabled();
         }, true);
 
-        hasMinePlots = checkPlugin("minePlots", () -> {
-            Plugin mP = Bukkit.getPluginManager().getPlugin("minePlots");
-            return mP != null && mP.isEnabled();
-        }, true);
-
         hasMythicMobs = checkPlugin("MythicMobs", () -> {
             Plugin mm = Bukkit.getPluginManager().getPlugin("MythicMobs");
             if(mm != null && mm.isEnabled()) {
@@ -147,6 +142,11 @@ public class IntegrationManager {
         hasResidence = checkPlugin("Residence", () -> {
             Plugin residence = Bukkit.getPluginManager().getPlugin("Residence");
             return residence != null && residence.isEnabled();
+        }, true);
+
+        hasHuskClaims = checkPlugin("HuskClaims", () -> {
+            Plugin huskClaims = Bukkit.getPluginManager().getPlugin("HuskClaims");
+            return huskClaims != null && huskClaims.isEnabled();
         }, true);
     }
 

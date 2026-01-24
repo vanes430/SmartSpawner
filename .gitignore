@@ -4,6 +4,8 @@
 .mtj.tmp/
 *.class
 *.jar
+!gradle-wrapper.jar
+!lib/*.jar
 *.war
 *.ear
 *.nar

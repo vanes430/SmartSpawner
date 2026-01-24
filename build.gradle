@@ -26,6 +26,7 @@ allprojects {
         maven { name = "Lumine Releases"; url = 'https://mvn.lumine.io/repository/maven-public/' }
         maven { name = "groupez"; url = uri("https://repo.groupez.dev/releases") }
         maven { name = "minecodes-repository-releases"; url = "https://maven.minecodes.pl/releases"}
+        maven { name = "william278"; url = "https://repo.william278.net/releases" }
     }
 }
 
