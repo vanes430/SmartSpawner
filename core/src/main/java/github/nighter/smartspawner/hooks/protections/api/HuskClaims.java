@@ -1,11 +1,9 @@
 package github.nighter.smartspawner.hooks.protections.api;
 
 import net.william278.huskclaims.api.BukkitHuskClaimsAPI;
-import net.william278.huskclaims.claim.Claim;
+import net.william278.huskclaims.operation.OperationType;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
-
-import java.util.UUID;
 
 public class HuskClaims {
 
@@ -14,10 +12,12 @@ public class HuskClaims {
     }
 
     public static boolean canInteract(Player player, Location location) {
-        Claim claim = getAPI().getClaimAt(getAPI().getPosition(location)).orElse(null);
-        if (claim == null) return true;
-
-        UUID ownerId = claim.getOwner().orElse(null);
-        return ownerId != null && ownerId.equals(player.getUniqueId());
+        return getAPI().getOperationTypeRegistry().getOperationType("container_open")
+                .map(type -> getAPI().isOperationAllowed(
+                        getAPI().getOnlineUser(player),
+                        type,
+                        getAPI().getPosition(location)
+                ))
+                .orElse(true);
     }
 }
