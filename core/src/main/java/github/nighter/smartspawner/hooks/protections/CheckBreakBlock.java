@@ -21,7 +21,7 @@ public class CheckBreakBlock {
         if (integrationManager.isHasSimpleClaimSystem() && !SimpleClaimSystem.canPlayerBreakClaimBlock(player, location)) return false;
         if (integrationManager.isHasPlotSquared() && !PlotSquared.canInteract(player, location)) return false;
         if (integrationManager.isHasResidence() && !Residence.canPlayerBreakBlock(player, location)) return false;
-        if (integrationManager.isHasHuskClaims() && !HuskClaims.canInteract(player, location)) return false;
+        if (integrationManager.isHasHuskClaims() && !HuskClaims.canBreak(player, location)) return false;
         return true;
     }
 }
