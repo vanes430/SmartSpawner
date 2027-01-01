@@ -1,13 +1,12 @@
 package github.nighter.smartspawner.spawner.gui.storage;
 
+import github.nighter.smartspawner.Scheduler;
 import github.nighter.smartspawner.SmartSpawner;
+import github.nighter.smartspawner.api.events.SpawnerDropAllEvent;
+import github.nighter.smartspawner.api.events.SpawnerTakeAllEvent;
+import github.nighter.smartspawner.api.gui.GuiLayoutType;
 import github.nighter.smartspawner.language.MessageService;
-import github.nighter.smartspawner.spawner.gui.layout.GuiLayoutConfig;
 import github.nighter.smartspawner.spawner.gui.storage.filter.FilterConfigUI;
-import github.nighter.smartspawner.spawner.gui.storage.ui.SpawnerStorageUI;
-import github.nighter.smartspawner.spawner.gui.storage.utils.ItemClickHandler;
-import github.nighter.smartspawner.spawner.gui.storage.utils.ItemMoveHelper;
-import github.nighter.smartspawner.spawner.gui.storage.utils.ItemMoveResult;
 import github.nighter.smartspawner.spawner.gui.main.SpawnerMenuUI;
 import github.nighter.smartspawner.spawner.gui.synchronization.SpawnerGuiViewManager;
 import github.nighter.smartspawner.spawner.gui.layout.GuiLayout;
@@ -16,10 +15,7 @@ import github.nighter.smartspawner.spawner.data.SpawnerManager;
 import github.nighter.smartspawner.spawner.properties.VirtualInventory;
 import github.nighter.smartspawner.language.LanguageManager;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
-import github.nighter.smartspawner.spawner.sell.SpawnerSellManager;
-import org.bukkit.Location;
-import org.bukkit.Material;
-import org.bukkit.Sound;
+import org.bukkit.*;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -28,17 +24,19 @@ import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
-import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.util.Vector;
-import org.bukkit.World;
 import org.bukkit.entity.Item;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+
+import static github.nighter.smartspawner.spawner.gui.sell.SpawnerSellConfirmUI.PreviousGui.STORAGE;
 
 public class SpawnerStorageAction implements Listener {
     private final SmartSpawner plugin;
@@ -47,47 +45,36 @@ public class SpawnerStorageAction implements Listener {
     private final SpawnerGuiViewManager spawnerGuiViewManager;
     private final MessageService messageService;
     private final FilterConfigUI filterConfigUI;
-    private final SpawnerSellManager spawnerSellManager;
     private final SpawnerManager spawnerManager;
 
     private static final int INVENTORY_SIZE = 54;
     private static final int STORAGE_SLOTS = 45;
 
     private record TransferResult(boolean anyItemMoved, boolean inventoryFull, int totalMoved) {}
-    private final Map<ClickType, ItemClickHandler> clickHandlers;
     private final Map<UUID, Long> lastItemClickTime = new ConcurrentHashMap<>();
-    private static final long CLICK_DELAY_MS = 300;
-    private final Random random = new Random();
-    private GuiLayout layout;
+    private static final long ITEM_CLICK_DELAY_MS = 100;
+    // Shift + double-click makes the client send one click per matching slot in the same tick,
+    // so warnings need their own cooldown or they flood chat.
+    private final Map<UUID, Map<String, Long>> lastWarningTimes = new ConcurrentHashMap<>();
+    private static final long WARNING_COOLDOWN_MS = 1000;
 
     public SpawnerStorageAction(SmartSpawner plugin) {
         this.plugin = plugin;
         this.languageManager = plugin.getLanguageManager();
-        this.clickHandlers = initializeClickHandlers();
         this.spawnerMenuUI = plugin.getSpawnerMenuUI();
         this.spawnerGuiViewManager = plugin.getSpawnerGuiViewManager();
         this.messageService = plugin.getMessageService();
         this.filterConfigUI = plugin.getFilterConfigUI();
-        this.spawnerSellManager = plugin.getSpawnerSellManager();
         this.spawnerManager = plugin.getSpawnerManager();
         loadConfig();
     }
 
     public void loadConfig() {
-        GuiLayoutConfig guiLayoutConfig = plugin.getGuiLayoutConfig();
-        layout = guiLayoutConfig.getCurrentLayout();
+        // Layouts are resolved and stored per inventory session.
     }
 
-    private Map<ClickType, ItemClickHandler> initializeClickHandlers() {
-        Map<ClickType, ItemClickHandler> handlers = new EnumMap<>(ClickType.class);
-        handlers.put(ClickType.RIGHT, (player, inv, slot, item, spawner) ->
-                takeSingleItem(player, inv, slot, item, spawner, true));
-        handlers.put(ClickType.LEFT, (player, inv, slot, item, spawner) ->
-                takeSingleItem(player, inv, slot, item, spawner, false));
-        return Collections.unmodifiableMap(handlers);
-    }
 
-    @EventHandler(priority = EventPriority.HIGH)
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onInventoryClick(InventoryClickEvent event) {
         if (!(event.getWhoClicked() instanceof Player player) ||
                 !(event.getInventory().getHolder(false) instanceof StoragePageHolder holder)) {
@@ -96,346 +83,397 @@ public class SpawnerStorageAction implements Listener {
 
         SpawnerData spawner = holder.getSpawnerData();
         int slot = event.getRawSlot();
-
-        // Cancel event immediately to prevent any vanilla behavior
         event.setCancelled(true);
 
-        // CRITICAL: Check if inventoryLock is available before ANY operation
-        if (!tryAcquireInventoryLock(spawner, player)) {
+        // Block ALL storage interactions while a sell is in progress.
+        // This closes the race window where the storage GUI could be reopened (by the
+        // reopenPreviousGui callback) before the async sell's item-removal step has run,
+        // which would otherwise allow items to be taken from the virtual inventory twice –
+        // once by the player and once by applySellResult.
+        if (spawner.isSelling()) {
+            plugin.getMessageService().sendMessage(player, "general.action_in_progress");
             return;
         }
 
-        try {
-            // Verify GUI is still valid and synced
-            if (!isGuiSyncValid(player, holder, spawner)) {
-                player.closeInventory();
-                return;
-            }
+        // Handle clicks outside valid storage GUI area
+        if (slot < 0 || slot >= INVENTORY_SIZE) {
+            return;
+        }
 
-            if (event.getAction() == InventoryAction.DROP_ONE_SLOT ||
-                    event.getAction() == InventoryAction.DROP_ALL_SLOT) {
+        // Handle item slot clicks (taking items from storage)
+        if (isItemSlot(slot)) {
+            handleItemSlotClick(player, slot, holder, spawner, event);
+            return;
+        }
 
-                if (slot >= 0 && slot < STORAGE_SLOTS) {
-                    ItemStack clickedItem = event.getCurrentItem();
-                    if (clickedItem != null && clickedItem.getType() != Material.AIR) {
-                        boolean dropStack = event.getAction() == InventoryAction.DROP_ALL_SLOT;
-                        handleItemDrop(player, spawner, event.getInventory(), slot, clickedItem, dropStack);
-                        return;
-                    }
-                }
-            }
-
-            if (slot < 0 || slot >= INVENTORY_SIZE) {
-                return;
-            }
-
-            if (isControlSlot(slot)) {
-                handleControlSlotClick(player, slot, holder, spawner, event.getInventory(), layout);
-                return;
-            }
-
+        // Handle control button clicks
+        if (isControlSlot(slot, holder.getLayout())) {
             ItemStack clickedItem = event.getCurrentItem();
             if (clickedItem == null || clickedItem.getType() == Material.AIR) {
                 return;
             }
-
-            ItemClickHandler handler = clickHandlers.get(event.getClick());
-            if (handler != null) {
-                handler.handle(player, event.getInventory(), slot, clickedItem, spawner);
-            }
-        } finally {
-            // CRITICAL: Always release locks in reverse order (LIFO - Last In First Out)
-            // This matches the acquisition order and prevents deadlock
-            spawner.getInventoryLock().unlock();
-            spawner.getLootGenerationLock().unlock();
+            handleControlSlotClick(
+                    player, slot, holder, spawner, event.getInventory(), event.getClick(), holder.getLayout());
         }
     }
 
     private void handleControlSlotClick(Player player, int slot, StoragePageHolder holder,
-                                        SpawnerData spawner, Inventory inventory, GuiLayout layout) {
-        Optional<String> buttonTypeOpt = layout.getButtonTypeAtSlot(slot);
-        if (buttonTypeOpt.isEmpty()) {
+                                        SpawnerData spawner, Inventory inventory, org.bukkit.event.inventory.ClickType clickType, GuiLayout layout) {
+        // OPTIMIZATION: Get button and action with click type fallback
+        Optional<github.nighter.smartspawner.spawner.gui.layout.GuiButton> buttonOpt = layout.getButtonAtSlot(slot);
+        if (buttonOpt.isEmpty()) {
             return;
         }
 
-        String buttonType = buttonTypeOpt.get();
+        var button = buttonOpt.get();
+        String clickTypeString = getClickTypeString(clickType);
+        String action = button.getActionWithFallback(clickTypeString);
 
-        switch (buttonType) {
+        if (action == null || action.isEmpty()) {
+            return;
+        }
+        if ("none".equals(action)) {
+            return;
+        }
+        if (!plugin.getGuiButtonInteractionService().tryUse(
+                player, GuiLayoutType.STORAGE_GUI, button)) {
+            return;
+        }
+
+        // OPTIMIZATION: Handle actions based on action value, not button name
+        switch (action) {
             case "sort_items":
-                handleSortItemsClick(player, spawner, inventory);
+                playActionResult(player, button, clickTypeString,
+                        handleSortItemsClick(player, spawner, inventory));
                 break;
-            case "item_filter":
+            case "open_filter":
+                plugin.getGuiButtonInteractionService().playNavigateSound(
+                        player, button, clickTypeString);
                 openFilterConfig(player, spawner);
                 break;
             case "previous_page":
                 if (holder.getCurrentPage() > 1) {
-                    updatePageContent(player, spawner, holder.getCurrentPage() - 1, inventory, true);
+                    plugin.getGuiButtonInteractionService().playNavigateSound(
+                            player, button, clickTypeString);
+                    updatePageContent(player, spawner, holder.getCurrentPage() - 1, inventory);
                 }
                 break;
             case "take_all":
-                handleTakeAllItems(player, inventory);
+                playActionResult(player, button, clickTypeString,
+                        handleTakeAllItems(player, inventory));
                 break;
             case "next_page":
                 if (holder.getCurrentPage() < holder.getTotalPages()) {
-                    updatePageContent(player, spawner, holder.getCurrentPage() + 1, inventory, true);
+                    plugin.getGuiButtonInteractionService().playNavigateSound(
+                            player, button, clickTypeString);
+                    updatePageContent(player, spawner, holder.getCurrentPage() + 1, inventory);
                 }
                 break;
             case "drop_page":
-                handleDropPageItems(player, spawner, inventory);
+                playActionResult(player, button, clickTypeString,
+                        handleDropPageItems(player, spawner, inventory));
                 break;
             case "sell_all":
-                if (plugin.hasSellIntegration()) {
-                    if (!player.hasPermission("smartspawner.sellall")) {
-                        messageService.sendMessage(player, "no_permission");
-                        return;
-                    }
-                    if (isClickTooFrequent(player)) {
-                        return;
-                    }
-                    player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
-                    spawnerSellManager.sellAllItems(player, spawner);
-                }
+                handleSellAction(player, spawner, false, button, clickTypeString, inventory);
                 break;
-            case "return":
-                openMainMenu(player, spawner);
+            case "sell_and_exp":
+                handleSellAction(player, spawner, true, button, clickTypeString, inventory);
+                break;
+            case "collect_exp":
+                playActionResult(player, button, clickTypeString,
+                        handleCollectExpAction(player, spawner, inventory));
+                break;
+            case "return_main":
+                plugin.getGuiButtonInteractionService().playNavigateSound(
+                        player, button, clickTypeString);
+                handleReturnToMainMenu(player, spawner);
+                break;
+            case "none":
+                // Display-only button — consume click, do nothing
+                break;
+            default:
+                // Unknown action, log warning
+                plugin.getLogger().warning("Unknown storage action: " + action);
                 break;
         }
     }
 
-    private boolean isControlSlot(int slot) {
+    /**
+     * Convert Bukkit ClickType to string for action lookup
+     * OPTIMIZATION: Cached string values to avoid repeated string creation
+     */
+    private String getClickTypeString(org.bukkit.event.inventory.ClickType clickType) {
+        return switch (clickType) {
+            case LEFT -> "left_click";
+            case RIGHT -> "right_click";
+            case SHIFT_LEFT -> "shift_left_click";
+            case SHIFT_RIGHT -> "shift_right_click";
+            default -> "left_click";
+        };
+    }
+
+    /**
+     * Handle sell action with optional exp collection
+     * OPTIMIZATION: Extracted common sell logic to reduce code duplication
+     */
+    private void handleSellAction(Player player, SpawnerData spawner, boolean collectExp,
+                                  github.nighter.smartspawner.spawner.gui.layout.GuiButton sourceButton,
+                                  String sourceClickType, Inventory inventory) {
+        if (!plugin.hasSellIntegration()) {
+            plugin.getGuiButtonInteractionService().playFailSound(
+                    player, sourceButton, sourceClickType);
+            return;
+        }
+
+        if (!player.hasPermission("smartspawner.sellall")) {
+            messageService.sendMessage(player, "command.no_permission");
+            plugin.getGuiButtonInteractionService().playFailSound(
+                    player, sourceButton, sourceClickType);
+            return;
+        }
+
+        // Check if there are items to sell
+        if (spawner.getVirtualInventory().getUsedSlots() == 0) {
+            if (collectExp && spawner.getSpawnerExp() > 0) {
+                // No items to sell, but collect the stored exp without leaving the storage GUI
+                boolean success = handleCollectExpAction(player, spawner, inventory);
+                playActionResult(player, sourceButton, sourceClickType, success);
+            } else {
+                messageService.sendMessage(player, "storage.empty");
+                plugin.getGuiButtonInteractionService().playFailSound(
+                        player, sourceButton, sourceClickType);
+            }
+            return;
+        }
+
+        // Open confirmation GUI
+        plugin.getSpawnerSellConfirmUI().openSellConfirmGui(
+                player, spawner, STORAGE, collectExp, sourceButton, sourceClickType);
+    }
+
+    /**
+     * Collects stored XP from the spawner while keeping the player on the storage GUI.
+     */
+    private boolean handleCollectExpAction(Player player, SpawnerData spawner, Inventory inventory) {
+        boolean collected = plugin.getSpawnerMenuAction().tryCollectExpForPlayer(player, spawner);
+        if (collected) {
+            // Refresh button display so the XP counter updates to 0
+            StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
+            if (holder != null) {
+                plugin.getSpawnerStorageUI().updateDisplay(inventory, spawner, holder.getCurrentPage(), holder.getTotalPages());
+            }
+        }
+        return collected;
+    }
+
+    /**
+     * Handle return to main menu action
+     */
+    private void handleReturnToMainMenu(Player player, SpawnerData spawner) {
+        player.closeInventory();
+        spawnerMenuUI.openSpawnerMenu(player, spawner, true);
+    }
+
+    private boolean isControlSlot(int slot, GuiLayout layout) {
         return layout != null && layout.isSlotUsed(slot);
     }
 
-    /**
-     * Try to acquire both lootGenerationLock and inventoryLock with timeout to prevent deadlock.
-     * CRITICAL: Must acquire locks in consistent order to prevent deadlock:
-     * 1. lootGenerationLock (to ensure no loot is being added)
-     * 2. inventoryLock (to ensure VirtualInventory consistency)
-     *
-     * @return true if both locks acquired, false otherwise
-     */
-    private boolean tryAcquireInventoryLock(SpawnerData spawner, Player player) {
-        try {
-            // STEP 1: Try to acquire lootGenerationLock first
-            // This ensures no loot is currently being generated/added to VirtualInventory
-            if (!spawner.getLootGenerationLock().tryLock(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                // Loot generation is in progress - must wait for it to complete
-                return false;
-            }
-
-            // STEP 2: Try to acquire inventoryLock
-            try {
-                if (!spawner.getInventoryLock().tryLock(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    // Release lootGenerationLock before returning
-                    spawner.getLootGenerationLock().unlock();
-                    return false;
-                }
-            } catch (InterruptedException e) {
-                // Failed to acquire inventoryLock - release lootGenerationLock
-                spawner.getLootGenerationLock().unlock();
-                Thread.currentThread().interrupt();
-                return false;
-            }
-
-            // Both locks acquired successfully
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
+    private boolean isItemSlot(int slot) {
+        // First 45 slots (0-44) are for storage items
+        return slot >= 0 && slot < STORAGE_SLOTS;
     }
 
     /**
-     * Validate that GUI is properly synced with VirtualInventory (source of truth).
-     * This prevents race conditions where GUI shows stale data.
-     *
-     * CRITICAL: This is called AFTER acquiring lootGenerationLock, which ensures:
-     * 1. No loot is currently being added to VirtualInventory
-     * 2. Any pending loot generation has completed
-     * 3. GUI updates from loot generation have been dispatched
+     * Handles clicks on item slots in the storage GUI.
+     * ALL clicks transfer items directly to player inventory (no cursor interaction).
+     * - LEFT CLICK: Take 1 item from stack
+     * - RIGHT CLICK: Take half of stack
+     * - SHIFT CLICK: Take entire stack
      */
-    private boolean isGuiSyncValid(Player player, StoragePageHolder holder, SpawnerData spawner) {
-        // Verify holder belongs to this spawner
-        if (!holder.getSpawnerData().getSpawnerId().equals(spawner.getSpawnerId())) {
-            plugin.getLogger().warning("GUI sync error: holder spawner mismatch for player " + player.getName());
-            return false;
+    private void handleItemSlotClick(Player player, int slot, StoragePageHolder holder,
+                                    SpawnerData spawner, InventoryClickEvent event) {
+        // Anti-spam check
+        if (isItemClickTooFrequent(player)) {
+            return;
         }
+        lastItemClickTime.put(player.getUniqueId(), System.currentTimeMillis());
 
-        // Verify current inventory matches holder
-        Inventory currentInv = player.getOpenInventory().getTopInventory();
-        if (!(currentInv.getHolder(false) instanceof StoragePageHolder currentHolder)) {
-            return false;
-        }
+        Inventory inventory = event.getInventory();
+        ItemStack clickedItem = inventory.getItem(slot);
 
-        if (!currentHolder.getSpawnerData().getSpawnerId().equals(spawner.getSpawnerId())) {
-            return false;
-        }
-
-        // Verify that holder's cached state matches VirtualInventory
-        // This ensures GUI has been updated with latest loot generation
-        int actualUsedSlots = spawner.getVirtualInventory().getUsedSlots();
-        int cachedUsedSlots = holder.getOldUsedSlots();
-
-        // If there's a significant difference, GUI is out of sync
-        // Allow small differences due to concurrent operations
-        if (Math.abs(actualUsedSlots - cachedUsedSlots) > StoragePageHolder.MAX_ITEMS_PER_PAGE) {
-            if (plugin.isDebugMode()) {
-                plugin.debug("GUI out of sync for player " + player.getName() +
-                           ": actual=" + actualUsedSlots + ", cached=" + cachedUsedSlots);
-            }
-            // Trigger a refresh from VirtualInventory
-            refreshGuiFromVirtualInventory(player, spawner, currentInv);
-            return false;
-        }
-
-        // All validations passed - GUI is synced with VirtualInventory (source of truth)
-        return true;
-    }
-
-    private void handleItemDrop(Player player, SpawnerData spawner, Inventory inventory,
-                                int slot, ItemStack item, boolean dropStack) {
-        // Note: Lock is already held by caller (onInventoryClick)
-
-        // CRITICAL: Verify item in slot matches what VirtualInventory expects
-        ItemStack actualItem = inventory.getItem(slot);
-        if (actualItem == null || !actualItem.isSimilar(item) || actualItem.getAmount() != item.getAmount()) {
-            // Desync detected - refresh GUI from VirtualInventory (source of truth)
-            plugin.getLogger().warning("Item desync detected in slot " + slot + " for player " + player.getName());
-            refreshGuiFromVirtualInventory(player, spawner, inventory);
+        // Nothing to take from empty slot
+        if (clickedItem == null || clickedItem.getType() == Material.AIR) {
             return;
         }
 
-        int amountToDrop = dropStack ? item.getAmount() : 1;
+        // Determine amount to take based on click type
+        ClickType clickType = event.getClick();
+        int amountToTake;
 
-        ItemStack droppedItem = item.clone();
-        droppedItem.setAmount(Math.min(amountToDrop, item.getAmount()));
-        List<ItemStack> itemsToRemove = new ArrayList<>();
-        itemsToRemove.add(droppedItem);
+        switch (clickType) {
+            case LEFT:
+                // Left click = take only 1 item
+                amountToTake = 1;
+                break;
+            case RIGHT:
+                // Right click = take half
+                amountToTake = (int) Math.ceil(clickedItem.getAmount() / 2.0);
+                break;
+            case SHIFT_LEFT:
+            case SHIFT_RIGHT:
+                // Shift click = take all
+                amountToTake = clickedItem.getAmount();
+                break;
+            default:
+                // Ignore other click types
+                return;
+        }
 
-        // Remove from VirtualInventory FIRST (source of truth)
-        spawner.removeItemsAndUpdateSellValue(itemsToRemove);
+        // Transfer items to player inventory
+        transferToPlayerInventory(player, clickedItem, amountToTake, inventory, spawner, holder);
+    }
 
-        int remaining = item.getAmount() - amountToDrop;
-        if (remaining <= 0) {
-            inventory.setItem(slot, null);
+    /**
+     * Optimized method to transfer items from storage to player inventory.
+     * Handles all click types with a single efficient path.
+     */
+    private void transferToPlayerInventory(Player player, ItemStack clickedItem, int amountToTake,
+                                          Inventory storageInv, SpawnerData spawner, StoragePageHolder holder) {
+        PlayerInventory playerInv = player.getInventory();
+        ItemStack toTransfer = clickedItem.clone();
+        toTransfer.setAmount(amountToTake);
+
+        int amountMoved = 0;
+        int remaining = amountToTake;
+
+        // Optimize: Try to stack with existing items first (more efficient)
+        for (int i = 0; i < 36 && remaining > 0; i++) {
+            ItemStack slot = playerInv.getItem(i);
+
+            if (slot != null && slot.getType() != Material.AIR && slot.isSimilar(toTransfer)) {
+                // Found similar item - try to stack
+                int space = slot.getMaxStackSize() - slot.getAmount();
+                if (space > 0) {
+                    int add = Math.min(space, remaining);
+                    slot.setAmount(slot.getAmount() + add);
+                    amountMoved += add;
+                    remaining -= add;
+                }
+            }
+        }
+
+        // Then fill empty slots
+        for (int i = 0; i < 36 && remaining > 0; i++) {
+            ItemStack slot = playerInv.getItem(i);
+
+            if (slot == null || slot.getType() == Material.AIR) {
+                int stackSize = Math.min(remaining, toTransfer.getMaxStackSize());
+                ItemStack newStack = toTransfer.clone();
+                newStack.setAmount(stackSize);
+                playerInv.setItem(i, newStack);
+                amountMoved += stackSize;
+                remaining -= stackSize;
+            }
+        }
+
+        // Update VirtualInventory if any items were moved
+        if (amountMoved > 0) {
+            ItemStack removed = toTransfer.clone();
+            removed.setAmount(amountMoved);
+
+            if (spawner.removeItemsAndUpdateSellValue(List.of(removed))) {
+                // Update display efficiently
+                updatePageAfterRemoval(player, storageInv, spawner, holder);
+
+                // Single sound effect
+                player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.5f, 1.0f);
+
+                // Notify if inventory was full
+                if (remaining > 0) {
+                    sendThrottledWarning(player, "general.inventory_full");
+                }
+            }
         } else {
-            ItemStack remainingItem = item.clone();
-            remainingItem.setAmount(remaining);
-            inventory.setItem(slot, remainingItem);
-        }
-
-        Location playerLoc = player.getLocation();
-        World world = player.getWorld();
-        UUID playerUUID = player.getUniqueId();
-
-        double yaw = Math.toRadians(playerLoc.getYaw());
-        double pitch = Math.toRadians(playerLoc.getPitch());
-
-        double sinYaw = -Math.sin(yaw);
-        double cosYaw = Math.cos(yaw);
-        double cosPitch = Math.cos(pitch);
-        double sinPitch = -Math.sin(pitch);
-
-        Location dropLocation = playerLoc.clone();
-        dropLocation.add(sinYaw * 0.3, 1.2, cosYaw * 0.3);
-        Item droppedItemWorld = world.dropItem(dropLocation, droppedItem, drop -> {
-            drop.setThrower(playerUUID);
-            drop.setPickupDelay(40);
-        });
-
-        Vector velocity = new Vector(
-                sinYaw * cosPitch * 0.3 + (random.nextDouble() - 0.5) * 0.1,
-                sinPitch * 0.3 + 0.1 + (random.nextDouble() - 0.5) * 0.1,
-                cosYaw * cosPitch * 0.3 + (random.nextDouble() - 0.5) * 0.1
-        );
-        droppedItemWorld.setVelocity(velocity);
-
-        // Log item drop action
-        if (plugin.getSpawnerActionLogger() != null) {
-            plugin.getSpawnerActionLogger().log(github.nighter.smartspawner.logging.SpawnerEventType.SPAWNER_ITEM_DROP, builder ->
-                    builder.player(player.getName(), player.getUniqueId())
-                            .location(spawner.getSpawnerLocation())
-                            .entityType(spawner.getEntityType())
-                            .metadata("item_type", droppedItem.getType().name())
-                            .metadata("amount_dropped", droppedItem.getAmount())
-                            .metadata("drop_stack", dropStack)
-            );
-        }
-
-        player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.5f, 1.2f);
-
-        spawner.updateHologramData();
-
-        StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
-        if (holder != null) {
-            // Only recalculate and update title if page count might have changed
-            // This optimization avoids expensive operations on every single item drop
-            int oldTotalPages = holder.getTotalPages();
-            int newTotalPages = calculateTotalPages(spawner);
-
-            if (oldTotalPages != newTotalPages) {
-                // Page count changed - update holder and title
-                int currentPage = holder.getCurrentPage();
-                int adjustedPage = Math.max(1, Math.min(currentPage, newTotalPages));
-
-                holder.setTotalPages(newTotalPages);
-                if (adjustedPage != currentPage) {
-                    holder.setCurrentPage(adjustedPage);
-                }
-
-                // Update the inventory title to reflect new page count
-                updateInventoryTitle(player, spawner, adjustedPage, newTotalPages);
-            }
-
-            // CRITICAL: Update oldUsedSlots BEFORE calling updateSpawnerMenuViewers
-            // This ensures other viewers get the correct page calculation
-            holder.updateOldUsedSlots();
-
-            spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
-            if (!spawner.isInteracted()) {
-                spawner.markInteracted();
-            }
-            if (spawner.getMaxSpawnerLootSlots() > holder.getOldUsedSlots() && spawner.getIsAtCapacity()) {
-                spawner.setIsAtCapacity(false);
-            }
+            // No items moved - inventory full
+            sendThrottledWarning(player, "general.inventory_full");
         }
     }
 
-    private void handleDropPageItems(Player player, SpawnerData spawner, Inventory inventory) {
-        // Note: Lock is already held by caller (onInventoryClick via handleControlSlotClick)
 
-        if (isClickTooFrequent(player)) {
-            return;
+    /**
+     * Updates the page display after items are removed from storage.
+     */
+    private void updatePageAfterRemoval(Player player, Inventory inventory,
+                                       SpawnerData spawner, StoragePageHolder holder) {
+        // Recalculate pages
+        int newTotalPages = calculateTotalPages(spawner);
+        int currentPage = holder.getCurrentPage();
+
+        // Clamp to valid page range
+        int adjustedPage = Math.max(1, Math.min(currentPage, newTotalPages));
+
+        holder.setTotalPages(newTotalPages);
+        if (adjustedPage != currentPage) {
+            holder.setCurrentPage(adjustedPage);
+        }
+        holder.updateOldUsedSlots();
+
+        // Update display
+        SpawnerStorageUI spawnerStorageUI = plugin.getSpawnerStorageUI();
+        spawnerStorageUI.updateDisplay(inventory, spawner, adjustedPage, newTotalPages);
+
+        // Update title if pages changed
+        if (newTotalPages != currentPage || adjustedPage != currentPage) {
+            updateInventoryTitle(player, spawner, adjustedPage, newTotalPages);
         }
 
+        // Update hologram and other viewers
+        spawner.updateHologramData();
+        spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
+
+        // Check capacity
+        if (spawner.getMaxSpawnerLootSlots() > holder.getOldUsedSlots() && spawner.getIsAtCapacity()) {
+            spawner.setIsAtCapacity(false);
+        }
+
+        // Mark as modified
+        spawner.markStorageDirty();
+    }
+
+    private boolean handleDropPageItems(Player player, SpawnerData spawner, Inventory inventory) {
         StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
         if (holder == null) {
-            return;
+            return false;
         }
 
         List<ItemStack> pageItems = new ArrayList<>();
         int itemsFoundCount = 0;
 
-        // CRITICAL: Collect items from GUI display (which should match VirtualInventory)
+        // Collect items from GUI display
         for (int i = 0; i < STORAGE_SLOTS; i++) {
             ItemStack item = inventory.getItem(i);
             if (item != null && item.getType() != Material.AIR) {
                 pageItems.add(item.clone());
                 itemsFoundCount += item.getAmount();
-                // Clear GUI slot immediately
                 inventory.setItem(i, null);
             }
         }
 
         if (pageItems.isEmpty()) {
-            messageService.sendMessage(player, "no_items_to_drop");
-            return;
+            messageService.sendMessage(player, "storage.empty");
+            return false;
+        }
+
+        if (SpawnerDropAllEvent.getHandlerList().getRegisteredListeners().length != 0) {
+            SpawnerDropAllEvent event = new SpawnerDropAllEvent(player, spawner.getSpawnerLocation(), pageItems);
+            Bukkit.getPluginManager().callEvent(event);
+            if (event.isCancelled()) return false;
+            pageItems = event.getItems();
         }
 
         final int itemsFound = itemsFoundCount;
 
-        // CRITICAL: Remove from VirtualInventory FIRST (source of truth)
-        // This operation is atomic and thread-safe
+        // Remove from VirtualInventory
         spawner.removeItemsAndUpdateSellValue(pageItems);
 
         dropItemsInDirection(player, pageItems);
@@ -453,9 +491,7 @@ public class SpawnerStorageAction implements Listener {
         if (spawner.getMaxSpawnerLootSlots() > holder.getOldUsedSlots() && spawner.getIsAtCapacity()) {
             spawner.setIsAtCapacity(false);
         }
-        if (!spawner.isInteracted()) {
-            spawner.markInteracted();
-        }
+        spawner.markStorageDirty();
 
         // Log drop page items action
         if (plugin.getSpawnerActionLogger() != null) {
@@ -468,8 +504,8 @@ public class SpawnerStorageAction implements Listener {
             );
         }
 
-        updatePageContent(player, spawner, holder.getCurrentPage(), inventory, false);
-        player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.8f, 0.8f);
+        updatePageContent(player, spawner, holder.getCurrentPage(), inventory);
+        return true;
     }
 
     private void dropItemsInDirection(Player player, List<ItemStack> items) {
@@ -492,17 +528,18 @@ public class SpawnerStorageAction implements Listener {
         Location dropLocation = playerLoc.clone();
         dropLocation.add(sinYaw * 0.3, 1.2, cosYaw * 0.3);
 
+        Vector velocity = new Vector(
+                sinYaw * cosPitch * 0.3,
+                sinPitch * 0.3 + 0.1,
+                cosYaw * cosPitch * 0.3
+        );
+
         for (ItemStack item : items) {
             Item droppedItem = world.dropItem(dropLocation, item, drop -> {
                 drop.setThrower(playerUUID);
                 drop.setPickupDelay(40);
             });
 
-            Vector velocity = new Vector(
-                    sinYaw * cosPitch * 0.3 + (random.nextDouble() - 0.5) * 0.1,
-                    sinPitch * 0.3 + 0.1 + (random.nextDouble() - 0.5) * 0.1,
-                    cosYaw * cosPitch * 0.3 + (random.nextDouble() - 0.5) * 0.1
-            );
 
             droppedItem.setVelocity(velocity);
         }
@@ -510,93 +547,11 @@ public class SpawnerStorageAction implements Listener {
 
 
     private void openFilterConfig(Player player, SpawnerData spawner) {
-        if (isClickTooFrequent(player)) {
-            return;
-        }
         filterConfigUI.openFilterConfigGUI(player, spawner);
     }
 
-    private void takeSingleItem(Player player, Inventory sourceInv, int slot, ItemStack item,
-                                SpawnerData spawner, boolean singleItem) {
-        // Note: Lock is already held by caller (onInventoryClick)
 
-        // CRITICAL: Verify item in slot matches what we expect
-        ItemStack actualItem = sourceInv.getItem(slot);
-        if (actualItem == null || !actualItem.isSimilar(item) || actualItem.getAmount() != item.getAmount()) {
-            // Desync detected - refresh GUI from VirtualInventory
-            plugin.getLogger().warning("Item desync detected in takeSingleItem for player " + player.getName());
-            refreshGuiFromVirtualInventory(player, spawner, sourceInv);
-            return;
-        }
-
-        PlayerInventory playerInv = player.getInventory();
-        VirtualInventory virtualInv = spawner.getVirtualInventory();
-
-        ItemMoveResult result = ItemMoveHelper.moveItems(
-                item,
-                singleItem ? 1 : item.getAmount(),
-                playerInv,
-                virtualInv
-        );
-        if (result.amountMoved() > 0) {
-            // Update GUI slot to match VirtualInventory state
-            updateInventorySlot(sourceInv, slot, item, result.amountMoved());
-
-            // CRITICAL: Remove from VirtualInventory (source of truth) - this updates sell value atomically
-            spawner.removeItemsAndUpdateSellValue(result.movedItems());
-
-            player.updateInventory();
-
-            spawner.updateHologramData();
-
-            StoragePageHolder holder = (StoragePageHolder) sourceInv.getHolder(false);
-            if (holder != null) {
-                // Only recalculate and update title if page count might have changed
-                // This optimization avoids expensive operations on every single item take
-                int oldTotalPages = holder.getTotalPages();
-                int newTotalPages = calculateTotalPages(spawner);
-
-                if (oldTotalPages != newTotalPages) {
-                    // Page count changed - update holder and title
-                    int currentPage = holder.getCurrentPage();
-                    int adjustedPage = Math.max(1, Math.min(currentPage, newTotalPages));
-
-                    holder.setTotalPages(newTotalPages);
-                    if (adjustedPage != currentPage) {
-                        holder.setCurrentPage(adjustedPage);
-                    }
-
-                    // Update the inventory title to reflect new page count
-                    updateInventoryTitle(player, spawner, adjustedPage, newTotalPages);
-                }
-
-                // CRITICAL: Update oldUsedSlots BEFORE calling updateSpawnerMenuViewers
-                // This ensures other viewers get the correct page calculation
-                holder.updateOldUsedSlots();
-
-                spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
-
-                if (spawner.getMaxSpawnerLootSlots() > holder.getOldUsedSlots() && spawner.getIsAtCapacity()) {
-                    spawner.setIsAtCapacity(false);
-                }
-            }
-        } else {
-            messageService.sendMessage(player, "inventory_full");
-        }
-    }
-
-    private static void updateInventorySlot(Inventory sourceInv, int slot, ItemStack item, int amountMoved) {
-        if (amountMoved >= item.getAmount()) {
-            sourceInv.setItem(slot, null);
-            return;
-        }
-
-        ItemStack remaining = item.clone();
-        remaining.setAmount(item.getAmount() - amountMoved);
-        sourceInv.setItem(slot, remaining);
-    }
-
-    private void updatePageContent(Player player, SpawnerData spawner, int newPage, Inventory inventory, boolean uiClickSound) {
+    private void updatePageContent(Player player, SpawnerData spawner, int newPage, Inventory inventory) {
         SpawnerStorageUI spawnerStorageUI = plugin.getSpawnerStorageUI();
         StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
 
@@ -611,9 +566,6 @@ public class SpawnerStorageAction implements Listener {
 
         updateInventoryTitle(player, spawner, newPage, totalPages);
 
-        if (uiClickSound) {
-            player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
-        }
     }
 
     private int calculateTotalPages(SpawnerData spawner) {
@@ -622,10 +574,7 @@ public class SpawnerStorageAction implements Listener {
     }
 
     private void updateInventoryTitle(Player player, SpawnerData spawner, int page, int totalPages) {
-        String newTitle = languageManager.getGuiTitle("gui_title_storage", Map.of(
-                "current_page", String.valueOf(page),
-                "total_pages", String.valueOf(totalPages)
-        ));
+        String newTitle = plugin.getSpawnerStorageUI().getStorageTitle(player, spawner, page, totalPages);
 
         try {
             player.getOpenInventory().setTitle(newTitle);
@@ -634,62 +583,44 @@ public class SpawnerStorageAction implements Listener {
         }
     }
 
-    private boolean isClickTooFrequent(Player player) {
+    private boolean isItemClickTooFrequent(Player player) {
         long now = System.currentTimeMillis();
         long last = lastItemClickTime.getOrDefault(player.getUniqueId(), 0L);
-        lastItemClickTime.put(player.getUniqueId(), now);
-        return (now - last) < CLICK_DELAY_MS;
+
+        if ((now - last) < ITEM_CLICK_DELAY_MS) {
+            sendThrottledWarning(player, "general.click_too_fast");
+            return true;
+        }
+        return false;
+    }
+
+    private void sendThrottledWarning(Player player, String messageKey) {
+        long now = System.currentTimeMillis();
+        Map<String, Long> playerWarnings = lastWarningTimes.computeIfAbsent(
+                player.getUniqueId(), ignored -> new ConcurrentHashMap<>());
+        long lastWarning = playerWarnings.getOrDefault(messageKey, 0L);
+        if ((now - lastWarning) >= WARNING_COOLDOWN_MS) {
+            playerWarnings.put(messageKey, now);
+            messageService.sendMessage(player, messageKey);
+        }
     }
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
         lastItemClickTime.remove(playerId);
+        lastWarningTimes.remove(playerId);
     }
 
-    private void openMainMenu(Player player, SpawnerData spawner) {
-        player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
-        if (spawner.isInteracted()){
-            spawnerManager.markSpawnerModified(spawner.getSpawnerId());
-            spawner.clearInteracted();
-        }
-
-        // Check if player is Bedrock and use appropriate menu
-        if (isBedrockPlayer(player)) {
-            if (plugin.getSpawnerMenuFormUI() != null) {
-                plugin.getSpawnerMenuFormUI().openSpawnerForm(player, spawner);
-            } else {
-                // Fallback to standard GUI if FormUI not available
-                spawnerMenuUI.openSpawnerMenu(player, spawner, true);
-            }
-        } else {
-            spawnerMenuUI.openSpawnerMenu(player, spawner, true);
-        }
-    }
-
-    private boolean isBedrockPlayer(Player player) {
-        if (plugin.getIntegrationManager() == null ||
-                plugin.getIntegrationManager().getFloodgateHook() == null) {
-            return false;
-        }
-        return plugin.getIntegrationManager().getFloodgateHook().isBedrockPlayer(player);
-    }
-
-    private void handleSortItemsClick(Player player, SpawnerData spawner, Inventory inventory) {
-        // Note: Lock is already held by caller (onInventoryClick via handleControlSlotClick)
-
-        if (isClickTooFrequent(player)) {
-            return;
-        }
-
+    private boolean handleSortItemsClick(Player player, SpawnerData spawner, Inventory inventory) {
         // Validate loot config
         if (spawner.getLootConfig() == null || spawner.getLootConfig().getAllItems() == null) {
-            return;
+            return false;
         }
 
         var lootItems = spawner.getLootConfig().getAllItems();
         if (lootItems.isEmpty()) {
-            return;
+            return false;
         }
 
         // Get current sort item
@@ -703,7 +634,7 @@ public class SpawnerStorageAction implements Listener {
                 .toList();
 
         if (sortedLoot.isEmpty()) {
-            return;
+            return false;
         }
 
         // Find next sort item
@@ -730,23 +661,17 @@ public class SpawnerStorageAction implements Listener {
         spawner.setPreferredSortItem(nextSort);
 
         // Mark spawner as modified to save the preference
-        if (!spawner.isInteracted()) {
-            spawner.markInteracted();
-        }
+        spawner.markStorageDirty();
         spawnerManager.queueSpawnerForSaving(spawner.getSpawnerId());
 
-        // CRITICAL: Re-sort VirtualInventory (source of truth)
-        // This operation is atomic and thread-safe
+        // Re-sort VirtualInventory
         spawner.getVirtualInventory().sortItems(nextSort);
 
         // Update GUI display to reflect VirtualInventory state
         StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
         if (holder != null) {
-            updatePageContent(player, spawner, holder.getCurrentPage(), inventory, false);
+            updatePageContent(player, spawner, holder.getCurrentPage(), inventory);
         }
-
-        // Play sound and show feedback
-        player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.2f);
 
         // Log items sort action
         if (plugin.getSpawnerActionLogger() != null) {
@@ -758,13 +683,14 @@ public class SpawnerStorageAction implements Listener {
                             .metadata("previous_sort", currentSort != null ? currentSort.name() : "none")
             );
         }
+        return true;
     }
 
     private void openLootPage(Player player, SpawnerData spawner, int page) {
         SpawnerStorageUI spawnerStorageUI = plugin.getSpawnerStorageUI();
         int totalPages = calculateTotalPages(spawner);
         final int finalPage = Math.max(1, Math.min(page, totalPages));
-        Inventory pageInventory = spawnerStorageUI.createStorageInventory(spawner, finalPage, totalPages);
+        Inventory pageInventory = spawnerStorageUI.createStorageInventory(player, spawner, finalPage, totalPages);
 
         // Log storage GUI opening
         if (plugin.getSpawnerActionLogger() != null) {
@@ -777,21 +703,15 @@ public class SpawnerStorageAction implements Listener {
             );
         }
 
-        player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
         player.openInventory(pageInventory);
     }
 
-    public void handleTakeAllItems(Player player, Inventory sourceInventory) {
-        // Note: Lock is already held by caller (onInventoryClick via handleControlSlotClick)
-
-        if (isClickTooFrequent(player)) {
-            return;
-        }
+    public boolean handleTakeAllItems(Player player, Inventory sourceInventory) {
         StoragePageHolder holder = (StoragePageHolder) sourceInventory.getHolder(false);
         SpawnerData spawner = holder.getSpawnerData();
         VirtualInventory virtualInv = spawner.getVirtualInventory();
 
-        // CRITICAL: Collect items from GUI (which should be synced with VirtualInventory)
+        // Collect items from GUI
         Map<Integer, ItemStack> sourceItems = new HashMap<>();
         for (int i = 0; i < STORAGE_SLOTS; i++) {
             ItemStack item = sourceInventory.getItem(i);
@@ -801,11 +721,18 @@ public class SpawnerStorageAction implements Listener {
         }
 
         if (sourceItems.isEmpty()) {
-            messageService.sendMessage(player, "no_items_to_take");
-            return;
+            messageService.sendMessage(player, "storage.empty");
+            return false;
         }
 
-        // Transfer items and update VirtualInventory atomically
+        if (SpawnerTakeAllEvent.getHandlerList().getRegisteredListeners().length != 0) {
+            SpawnerTakeAllEvent event = new SpawnerTakeAllEvent(player, spawner.getSpawnerLocation(), sourceItems);
+            Bukkit.getPluginManager().callEvent(event);
+            if (event.isCancelled()) return false;
+            sourceItems = event.getItems();
+        }
+
+        // Transfer items and update VirtualInventory
         TransferResult result = transferItems(player, sourceInventory, sourceItems, virtualInv);
         sendTransferMessage(player, result);
         player.updateInventory();
@@ -834,9 +761,7 @@ public class SpawnerStorageAction implements Listener {
             if (spawner.getMaxSpawnerLootSlots() > holder.getOldUsedSlots() && spawner.getIsAtCapacity()) {
                 spawner.setIsAtCapacity(false);
             }
-            if (!spawner.isInteracted()) {
-                spawner.markInteracted();
-            }
+            spawner.markStorageDirty();
 
             // Log take all items action
             if (plugin.getSpawnerActionLogger() != null) {
@@ -849,6 +774,19 @@ public class SpawnerStorageAction implements Listener {
                                 .metadata("items_left", itemsLeft)
                 );
             }
+        }
+        return result.anyItemMoved;
+    }
+
+    private void playActionResult(
+            Player player,
+            github.nighter.smartspawner.spawner.gui.layout.GuiButton button,
+            String clickType,
+            boolean success) {
+        if (success) {
+            plugin.getGuiButtonInteractionService().playSuccessSound(player, button, clickType);
+        } else {
+            plugin.getGuiButtonInteractionService().playFailSound(player, button, clickType);
         }
     }
 
@@ -912,16 +850,14 @@ public class SpawnerStorageAction implements Listener {
             }
         }
 
-        // CRITICAL: Update VirtualInventory atomically (source of truth)
+        // Update VirtualInventory
         if (!itemsToRemove.isEmpty()) {
             StoragePageHolder holder = (StoragePageHolder) sourceInventory.getHolder(false);
             SpawnerData spawnerData = holder.getSpawnerData();
 
-            // This operation is atomic and updates sell value
             spawnerData.removeItemsAndUpdateSellValue(itemsToRemove);
             spawnerData.updateHologramData();
 
-            // Update holder's cached state
             holder.updateOldUsedSlots();
         }
 
@@ -931,39 +867,54 @@ public class SpawnerStorageAction implements Listener {
 
     private void sendTransferMessage(Player player, TransferResult result) {
         if (!result.anyItemMoved) {
-            messageService.sendMessage(player, "inventory_full");
-        } else {
-            Map<String, String> placeholders = new HashMap<>();
-            placeholders.put("amount", String.valueOf(result.totalMoved));
-            messageService.sendMessage(player, "take_all_items", placeholders);
+            sendThrottledWarning(player, "general.inventory_full");
         }
     }
 
-    private void refreshGuiFromVirtualInventory(Player player, SpawnerData spawner, Inventory inventory) {
-        StoragePageHolder holder = (StoragePageHolder) inventory.getHolder(false);
-        if (holder == null) {
+
+    /**
+     * Storage is single-viewer: opening a spawner's storage while another player has it open is refused.
+     * Each viewer holds their own copy of the page, so with two viewers one can take items the other
+     * already emptied from the copy that has not been refreshed yet.
+     */
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        if (!(event.getPlayer() instanceof Player player)
+                || !(event.getInventory().getHolder(false) instanceof StoragePageHolder holder)) {
             return;
         }
 
-        // Recalculate pages from VirtualInventory
-        int totalPages = calculateTotalPages(spawner);
-        int currentPage = Math.max(1, Math.min(holder.getCurrentPage(), totalPages));
-
-        holder.setTotalPages(totalPages);
-        holder.setCurrentPage(currentPage);
-        holder.updateOldUsedSlots();
-
-        // Refresh display from VirtualInventory
-        SpawnerStorageUI spawnerStorageUI = plugin.getSpawnerStorageUI();
-        spawnerStorageUI.updateDisplay(inventory, spawner, currentPage, totalPages);
-
-        // Notify other viewers to sync as well
-        spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
-
-        if (plugin.isDebugMode()) {
-            plugin.debug("GUI refreshed from VirtualInventory for player " + player.getName() +
-                        " on spawner " + spawner.getSpawnerId());
+        if (isStorageInUseByOther(player, holder.getSpawnerData())) {
+            event.setCancelled(true);
+            messageService.sendMessage(player, "storage.in_use");
+            // Paper closes the previous menu server-side before this event without telling the client,
+            // which would leave the player on a stale GUI whose items it can take. Close it client-side too.
+            Scheduler.runEntityTask(player, () -> {
+                if (player.isOnline() && player.getOpenInventory().getType() == InventoryType.CRAFTING) {
+                    player.closeInventory();
+                }
+            });
         }
+    }
+
+    /**
+     * Whether another player has this spawner's storage open. Callers that open the storage from
+     * another GUI check this first, so a refused player stays on the GUI they came from.
+     */
+    public boolean isStorageInUseByOther(Player player, SpawnerData spawner) {
+        String spawnerId = spawner.getSpawnerId();
+        for (Player viewer : spawnerGuiViewManager.getViewers(spawnerId)) {
+            if (!viewer.getUniqueId().equals(player.getUniqueId()) && isViewingStorage(viewer, spawnerId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Checks the open inventory rather than trusting the tracker, so a stale entry never locks the storage.
+    private boolean isViewingStorage(Player viewer, String spawnerId) {
+        return viewer.getOpenInventory().getTopInventory().getHolder(false) instanceof StoragePageHolder holder
+                && holder.getSpawnerData().getSpawnerId().equals(spawnerId);
     }
 
     @EventHandler
@@ -976,15 +927,23 @@ public class SpawnerStorageAction implements Listener {
 
     @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
-        if (!(event.getInventory().getHolder(false) instanceof StoragePageHolder holder)) {
+        Inventory inventory = event.getInventory();
+        if (!(inventory.getHolder(false) instanceof StoragePageHolder holder)) {
             return;
         }
 
+        // Inventory close events already execute on the owning player's region thread.
+        // Do not defer this work to the player's scheduler: after closing, a block-backed
+        // inventory could belong to a different region and resolving its holder there
+        // violates Folia's thread ownership rules.
+        handleInventoryClose(holder);
+    }
 
+    private void handleInventoryClose(StoragePageHolder holder) {
         SpawnerData spawner = holder.getSpawnerData();
-        if (spawner.isInteracted()){
+        if (spawner.isStorageDirty()){
             plugin.getSpawnerManager().markSpawnerModified(spawner.getSpawnerId());
-            spawner.clearInteracted();
+            spawner.clearStorageDirty();
         }
     }
 }

@@ -5,7 +5,6 @@ import github.nighter.smartspawner.commands.list.ListSubCommand;
 import github.nighter.smartspawner.commands.list.gui.list.enums.FilterOption;
 import github.nighter.smartspawner.commands.list.gui.list.enums.SortOption;
 import github.nighter.smartspawner.commands.list.gui.worldselection.WorldSelectionHolder;
-import github.nighter.smartspawner.language.LanguageManager;
 import github.nighter.smartspawner.language.MessageService;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
 import github.nighter.smartspawner.spawner.data.SpawnerManager;
@@ -16,17 +15,17 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 public class SpawnerListGUI implements Listener {
-    private final LanguageManager languageManager;
     private final MessageService messageService;
     private final SpawnerManager spawnerManager;
     private final ListSubCommand listSubCommand;
+    private final NamespacedKey worldNameKey;
     private static final Set<Material> SPAWNER_MATERIALS = EnumSet.of(
             Material.PLAYER_HEAD, Material.SPAWNER, Material.ZOMBIE_HEAD,
             Material.SKELETON_SKULL, Material.WITHER_SKELETON_SKULL,
@@ -35,19 +34,19 @@ public class SpawnerListGUI implements Listener {
     private static final String patternString = "#([A-Za-z0-9]+)";
 
     public SpawnerListGUI(SmartSpawner plugin) {
-        this.languageManager = plugin.getLanguageManager();
         this.messageService = plugin.getMessageService();
         this.spawnerManager = plugin.getSpawnerManager();
         this.listSubCommand = plugin.getListSubCommand();
+        this.worldNameKey = new NamespacedKey(plugin, "world_name");
     }
 
     @EventHandler
     public void onWorldSelectionClick(InventoryClickEvent event) {
-        if (!(event.getInventory().getHolder(false) instanceof WorldSelectionHolder)) return;
+        if (!(event.getInventory().getHolder(false) instanceof WorldSelectionHolder holder)) return;
         if (!(event.getWhoClicked() instanceof Player player)) return;
 
         if (!player.hasPermission("smartspawner.command.list")) {
-            messageService.sendMessage(player, "no_permission");
+            messageService.sendMessage(player, "command.no_permission");
             return;
         }
         event.setCancelled(true);
@@ -55,47 +54,28 @@ public class SpawnerListGUI implements Listener {
         ItemStack clickedItem = event.getCurrentItem();
         if (clickedItem == null || !clickedItem.hasItemMeta() || !clickedItem.getItemMeta().hasDisplayName()) return;
 
-        String displayName = ChatColor.stripColor(clickedItem.getItemMeta().getDisplayName());
+        String targetServer = holder.getTargetServer();
+        boolean isRemote = holder.isRemoteServer();
 
-        // Check for original layout slots first (for backward compatibility)
-        if (event.getSlot() == 11 && displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.overworld.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world", 1);
-            return;
-        } else if (event.getSlot() == 13 && displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.nether.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world_nether", 1);
-            return;
-        } else if (event.getSlot() == 15 && displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.end.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world_the_end", 1);
+        // Handle back button for world selection (both local and remote when cross-server is enabled)
+        if (clickedItem.getType() == Material.RED_STAINED_GLASS_PANE) {
+            // Go back to server selection
+            listSubCommand.openServerSelectionGUI(player);
             return;
         }
 
-        // For custom layout or any other slots, determine world by name
-        if (displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.overworld.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world", 1);
-        } else if (displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.nether.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world_nether", 1);
-        } else if (displayName.equals(ChatColor.stripColor(languageManager.getGuiTitle("world_buttons.end.name")))) {
-            listSubCommand.openSpawnerListGUI(player, "world_the_end", 1);
-        } else {
-            // For custom worlds, find the matching world
-            for (World world : Bukkit.getWorlds()) {
-                String worldDisplayName = formatWorldName(world.getName());
+        String worldName = clickedItem.getItemMeta().getPersistentDataContainer().get(
+                worldNameKey,
+                PersistentDataType.STRING
+        );
+        if (worldName == null) return;
 
-                if (spawnerManager.countSpawnersInWorld(world.getName()) > 0 &&
-                        displayName.contains(worldDisplayName)) {
-                    listSubCommand.openSpawnerListGUI(player, world.getName(), 1);
-                    break;
-                }
-            }
+        if (isRemote) {
+            listSubCommand.openSpawnerListGUIForServer(player, targetServer, worldName, 1);
+            return;
         }
-    }
 
-    // Helper method to format world name (same as in listSubCommand)
-    private String formatWorldName(String worldName) {
-        // Convert something like "my_custom_world" to "My Custom World"
-        return Arrays.stream(worldName.replace('_', ' ').split(" "))
-                .map(word -> word.substring(0, 1).toUpperCase() + word.substring(1).toLowerCase())
-                .collect(Collectors.joining(" "));
+        listSubCommand.openSpawnerListGUI(player, worldName, 1);
     }
 
     @EventHandler
@@ -104,7 +84,7 @@ public class SpawnerListGUI implements Listener {
         if (!(event.getWhoClicked() instanceof Player player)) return;
 
         if (!player.hasPermission("smartspawner.list")) {
-            messageService.sendMessage(player, "no_permission");
+            messageService.sendMessage(player, "command.no_permission");
             return;
         }
         event.setCancelled(true);
@@ -116,50 +96,78 @@ public class SpawnerListGUI implements Listener {
         int totalPages = holder.getTotalPages();
         FilterOption currentFilter = holder.getFilterOption();
         SortOption currentSort = holder.getSortType();
+        String targetServer = holder.getTargetServer();
+        boolean isRemote = holder.isRemoteServer();
 
-        // Handle filter button click
+        // Handle filter button click (works for both local and remote)
         if (event.getSlot() == 48) {
             // Cycle to next filter option
             FilterOption nextFilter = currentFilter.getNextOption();
 
-            // Save user preference when they change filter
-            listSubCommand.saveUserPreference(player, worldName, nextFilter, currentSort);
+            // Save user preference when they change filter (only for local)
+            if (!isRemote) {
+                listSubCommand.saveUserPreference(player, worldName, nextFilter, currentSort);
+            }
 
-            listSubCommand.openSpawnerListGUI(player, worldName, 1, nextFilter, currentSort);
+            if (isRemote) {
+                listSubCommand.openSpawnerListGUIForServer(player, targetServer, worldName, 1, nextFilter, currentSort);
+            } else {
+                listSubCommand.openSpawnerListGUI(player, worldName, 1, nextFilter, currentSort);
+            }
             return;
         }
 
-        // Handle sort button click
+        // Handle sort button click (works for both local and remote)
         if (event.getSlot() == 50) {
             // Cycle to next sort option
             SortOption nextSort = currentSort.getNextOption();
 
-            // Save user preference when they change sort
-            listSubCommand.saveUserPreference(player, worldName, currentFilter, nextSort);
+            // Save user preference when they change sort (only for local)
+            if (!isRemote) {
+                listSubCommand.saveUserPreference(player, worldName, currentFilter, nextSort);
+            }
 
-            listSubCommand.openSpawnerListGUI(player, worldName, 1, currentFilter, nextSort);
+            if (isRemote) {
+                listSubCommand.openSpawnerListGUIForServer(player, targetServer, worldName, 1, currentFilter, nextSort);
+            } else {
+                listSubCommand.openSpawnerListGUI(player, worldName, 1, currentFilter, nextSort);
+            }
             return;
         }
 
-        // Handle navigation
+        // Handle navigation - works for both local and remote
         if (event.getSlot() == 45 && currentPage > 1) {
             // Previous page
-            listSubCommand.openSpawnerListGUI(player, worldName, currentPage - 1, currentFilter, currentSort);
+            if (isRemote) {
+                listSubCommand.openSpawnerListGUIForServer(player, targetServer, worldName, currentPage - 1);
+            } else {
+                listSubCommand.openSpawnerListGUI(player, worldName, currentPage - 1, currentFilter, currentSort);
+            }
             return;
         }
 
         if (event.getSlot() == 49) {
-            // Save preference before going back to world selection
-            listSubCommand.saveUserPreference(player, worldName, currentFilter, currentSort);
+            // Save preference before going back to world selection (only for local)
+            if (!isRemote) {
+                listSubCommand.saveUserPreference(player, worldName, currentFilter, currentSort);
+            }
 
             // Back to world selection
-            listSubCommand.openWorldSelectionGUI(player);
+            if (isRemote) {
+                listSubCommand.openWorldSelectionGUIForServer(player, targetServer);
+            } else {
+                listSubCommand.openWorldSelectionGUI(player);
+            }
             return;
         }
 
         if (event.getSlot() == 53 && currentPage < totalPages) {
             // Next page
-            listSubCommand.openSpawnerListGUI(player, worldName, currentPage + 1, currentFilter, currentSort);
+            if (isRemote) {
+                listSubCommand.openSpawnerListGUIForServer(player, targetServer, worldName, currentPage + 1);
+            } else {
+                listSubCommand.openSpawnerListGUI(player, worldName, currentPage + 1, currentFilter, currentSort);
+            }
             return;
         }
 
@@ -196,6 +204,10 @@ public class SpawnerListGUI implements Listener {
     }
 
     private void handleSpawnerItemClick(Player player, ItemStack item, SpawnerListHolder holder) {
+        if (holder.isRemoteServer()) {
+            return;
+        }
+
         // Extract spawner ID from the item name
         String displayName = item.getItemMeta().getDisplayName();
         Pattern pattern = Pattern.compile(patternString);
@@ -206,11 +218,14 @@ public class SpawnerListGUI implements Listener {
             SpawnerData spawner = spawnerManager.getSpawnerById(spawnerId);
 
             if (spawner != null) {
-                // Open the management GUI instead of directly teleporting
-                listSubCommand.openSpawnerManagementGUI(player, spawnerId, 
-                    holder.getWorldName(), holder.getCurrentPage());
+                listSubCommand.openSpawnerManagementGUI(
+                        player,
+                        spawnerId,
+                        holder.getWorldName(),
+                        holder.getCurrentPage()
+                );
             } else {
-                messageService.sendMessage(player, "spawner_not_found");
+                messageService.sendMessage(player, "command.list.teleport_failed");
             }
         }
     }

@@ -3,8 +3,8 @@ version: '${version}'
 main: github.nighter.smartspawner.SmartSpawner
 api-version: '1.21'
 description: "A GUI-based spawner plugin that generates items and experience without spawning mobs"
-authors: [ https://github.com/NighterDevelopment/SmartSpawner ]
-website: "https://nighterdevelopment.github.io/smartspawner-docs/"
+authors: [ https://github.com/OpenVdra/SmartSpawner ]
+website: "https://openvdra.github.io/SmartSpawner/"
 folia-supported: true
 
 # Load order - POSTWORLD means after all worlds are loaded
@@ -13,21 +13,9 @@ load: POSTWORLD
 # Prefix for logging messages
 prefix: "SmartSpawner"
 
-# Bootstrap configuration
-# bootstrapper: github.nighter.smartspawner.SmartSpawnerBootstrap
-
 # Dependencies
 dependencies:
   server:
-    # Bedrock Support Plugins
-    floodgate:
-      load: BEFORE
-      required: false
-      join-classpath: true
-    Geyser-Spigot:
-      load: BEFORE
-      required: false
-      join-classpath: true
     # Shop Plugins
     EconomyShopGUI:
       load: AFTER
@@ -45,13 +33,9 @@ dependencies:
       load: BEFORE
       required: false
       join-classpath: true
-    ExcellentShop:
-      load: BEFORE
-      required: false
-      join-classpath: true
 
     # Economy Plugins
-    CoinsEngine:
+    ExcellentEconomy:
       load: BEFORE
       required: false
       join-classpath: true
@@ -93,7 +77,14 @@ dependencies:
       load: BEFORE
       required: false
       join-classpath: true
-
+    FactionsUUID:
+      load: BEFORE
+      required: false
+      join-classpath: true
+    BlockLocker:
+      load: BEFORE
+      required: false
+      join-classpath: true
     # World Management Plugins
     Multiverse-Core:
       load: BEFORE
@@ -162,10 +153,30 @@ permissions:
 
   smartspawner.command.prices:
     description: "Allow viewing sell prices of spawner items"
-    default: true
+    default: op
 
   smartspawner.command.clear:
     description: "Allow clearing holograms and ghost spawners"
+    default: op
+
+  smartspawner.command.near:
+    description: "Allow highlighting nearby spawners through walls"
+    default: op
+
+  smartspawner.command.set:
+    description: "Allow setting SmartSpawner stack size, range, and delay"
+    default: op
+
+  smartspawner.command.language:
+    description: "Allow changing the active SmartSpawner language"
+    default: op
+
+  smartspawner.command.gui_layout:
+    description: "Allow changing the active SmartSpawner GUI layout"
+    default: op
+
+  smartspawner.command.editloot:
+    description: "Allow editing a spawner's loot table in game"
     default: op
 
   # Feature permissions
@@ -181,10 +192,10 @@ permissions:
     description: "Allow breaking spawners"
     default: true
 
+  smartspawner.break.bypassdropchance:
+    description: "Bypass spawner drop chance and always receive spawner drops"
+    default: op
+
   smartspawner.sellall:
     description: "Allow selling items in spawner storage GUI"
     default: true
-
-  smartspawner.limits.bypass:
-    description: "Bypass spawner limits per chunk"
-    default: false

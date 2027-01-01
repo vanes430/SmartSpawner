@@ -2,15 +2,12 @@ package github.nighter.smartspawner.spawner.gui.synchronization.services;
 
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.Scheduler;
-import github.nighter.smartspawner.language.LanguageManager;
-import github.nighter.smartspawner.spawner.gui.storage.ui.SpawnerStorageUI;
+import github.nighter.smartspawner.spawner.gui.storage.SpawnerStorageUI;
 import github.nighter.smartspawner.spawner.gui.storage.StoragePageHolder;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
-
-import java.util.Map;
 
 /**
  * Service responsible for handling storage GUI page updates.
@@ -21,32 +18,11 @@ public class StorageUpdateService {
     private static final int ITEMS_PER_PAGE = 45;
 
     private final SmartSpawner plugin;
-    private final LanguageManager languageManager;
     private final SpawnerStorageUI spawnerStorageUI;
-
-    // Cache for storage title format
-    private String cachedStorageTitleFormat = null;
 
     public StorageUpdateService(SmartSpawner plugin) {
         this.plugin = plugin;
-        this.languageManager = plugin.getLanguageManager();
         this.spawnerStorageUI = plugin.getSpawnerStorageUI();
-        initializeCache();
-    }
-
-    /**
-     * Initializes the cached storage title format.
-     */
-    private void initializeCache() {
-        cachedStorageTitleFormat = languageManager.getGuiTitle("gui_title_storage");
-    }
-
-    /**
-     * Reloads the cached storage title format.
-     */
-    public void reloadCache() {
-        cachedStorageTitleFormat = null;
-        initializeCache();
     }
 
     /**
@@ -121,12 +97,13 @@ public class StorageUpdateService {
                 holder.updateOldUsedSlots();
                 
                 // Update inventory title and contents
-                String newTitle = getStorageTitle(targetPage, newTotalPages);
+                String newTitle = spawnerStorageUI.getStorageTitle(viewer, spawner, targetPage, newTotalPages);
                 viewer.getOpenInventory().setTitle(newTitle);
                 spawnerStorageUI.updateDisplay(inventory, spawner, targetPage, newTotalPages);
             } catch (Exception e) {
                 // Fall back to creating a new inventory
                 Inventory newInv = spawnerStorageUI.createStorageInventory(
+                        viewer,
                         spawner,
                         targetPage,
                         newTotalPages
@@ -151,28 +128,4 @@ public class StorageUpdateService {
         return totalItems <= 0 ? 1 : (int) Math.ceil((double) totalItems / ITEMS_PER_PAGE);
     }
 
-    /**
-     * Gets the formatted storage title with page information.
-     *
-     * @param page Current page number
-     * @param totalPages Total number of pages
-     * @return Formatted title
-     */
-    private String getStorageTitle(int page, int totalPages) {
-        if (cachedStorageTitleFormat == null) {
-            cachedStorageTitleFormat = languageManager.getGuiTitle("gui_title_storage");
-        }
-        
-        // Fast path: no placeholders (check for correct placeholder format)
-        if (!cachedStorageTitleFormat.contains("{current_page}") && 
-            !cachedStorageTitleFormat.contains("{total_pages}")) {
-            return cachedStorageTitleFormat;
-        }
-        
-        // Use placeholder replacement - always get fresh title with current values
-        return languageManager.getGuiTitle("gui_title_storage", Map.of(
-            "current_page", String.valueOf(page),
-            "total_pages", String.valueOf(totalPages)
-        ));
-    }
 }

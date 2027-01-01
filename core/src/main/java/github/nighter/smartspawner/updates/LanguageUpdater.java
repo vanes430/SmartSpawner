@@ -1,248 +1,89 @@
 package github.nighter.smartspawner.updates;
 
 import github.nighter.smartspawner.SmartSpawner;
-import lombok.Getter;
+import github.nighter.smartspawner.language.file.LanguageFileType;
+import github.nighter.smartspawner.language.file.LanguageFiles;
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.util.*;
+import java.io.File;
+import java.util.List;
+import java.util.Set;
 
+/**
+ * Keeps every language file in use in sync with the defaults. Version-less: on every startup missing
+ * keys are topped up (values and comments) while user translations are preserved. See {@link YamlMigrator}.
+ * Files that moved or merged in 1.8.0 are handled once, before this, by {@link LanguageRestructure}.
+ */
 public class LanguageUpdater {
-    private final String currentVersion;
-    private final SmartSpawner plugin;
-    private static final String LANGUAGE_VERSION_KEY = "language_version";
-    private static final List<String> SUPPORTED_LANGUAGES = Arrays.asList("en_US", "vi_VN", "de_DE");
 
-    // Track which file types to update
-    private final Set<LanguageFileType> activeFileTypes = new HashSet<>();
+    private final SmartSpawner plugin;
 
     public LanguageUpdater(SmartSpawner plugin) {
-        this(plugin, LanguageFileType.values());
-    }
-
-    public LanguageUpdater(SmartSpawner plugin, LanguageFileType... fileTypes) {
         this.plugin = plugin;
-        this.currentVersion = plugin.getDescription().getVersion();
-        activeFileTypes.addAll(Arrays.asList(fileTypes));
         checkAndUpdateLanguageFiles();
     }
 
-    @Getter
-    public enum LanguageFileType {
-        MESSAGES("messages.yml"),
-        GUI("gui.yml"),
-        FORMATTING("formatting.yml"),
-        ITEMS("items.yml");
-
-        private final String fileName;
-
-        LanguageFileType(String fileName) {
-            this.fileName = fileName;
-        }
-    }
-
     /**
-     * Check and update all language files for all supported languages
+     * For the active locale and every locale folder on disk (every bundled locale too while
+     * {@code language_auto_detect} is on), ensures every language file is present and up-to-date. Files
+     * are created if missing, otherwise merged-updated. User-customised values are preserved. A custom
+     * locale (no bundled copy) only gets the renames: there is nothing to top up from, and a key it
+     * lacks falls back to the server language and then to the shipped {@code en_US} at runtime.
      */
     public void checkAndUpdateLanguageFiles() {
-        for (String language : SUPPORTED_LANGUAGES) {
+        String activeLocale = plugin.getConfig().getString("language", LanguageFiles.BASE_LOCALE);
+        boolean autoDetect = plugin.getConfig().getBoolean("language_auto_detect", false);
+        for (String language : LanguageFiles.localesInUse(plugin.getDataFolder(), activeLocale, autoDetect)) {
+            boolean bundled = LanguageFiles.SUPPORTED_LANGUAGES.contains(language);
             File langDir = new File(plugin.getDataFolder(), "language/" + language);
+            if (!bundled && !langDir.isDirectory()) continue;
+            langDir.mkdirs();
 
-            // Create language directory if it doesn't exist
-            if (!langDir.exists()) {
-                langDir.mkdirs();
-            }
+            for (LanguageFileType type : LanguageFileType.values()) {
+                File langFile   = new File(langDir, type.getFileName());
+                if (!bundled && !langFile.exists()) continue;
+                String resource = "language/" + language + "/" + type.getFileName();
+                List<YamlMigrator.Rename> renames = ConfigMigrations.forLanguageFile(type);
 
-            // Check and update each language file type
-            for (LanguageFileType fileType : activeFileTypes) {
-                File languageFile = new File(langDir, fileType.getFileName());
-                updateLanguageFile(language, languageFile, fileType);
-            }
-        }
-    }
-
-    /**
-     * Update a specific language file
-     *
-     * @param language     The language code (e.g., "en_US")
-     * @param languageFile The file to update
-     * @param fileType     The type of language file
-     */
-    private void updateLanguageFile(String language, File languageFile, LanguageFileType fileType) {
-        try {
-            // Create parent directory if it doesn't exist
-            if (!languageFile.getParentFile().exists()) {
-                languageFile.getParentFile().mkdirs();
-            }
-
-            // Create the file if it doesn't exist
-            if (!languageFile.exists()) {
-                createDefaultLanguageFileWithHeader(language, languageFile, fileType);
-                plugin.getLogger().info("Created new " + fileType.getFileName() + " for " + language);
-                return;
-            }
-
-            FileConfiguration currentConfig = YamlConfiguration.loadConfiguration(languageFile);
-            String configVersionStr = currentConfig.getString(LANGUAGE_VERSION_KEY, "0.0.0");
-            Version configVersion = new Version(configVersionStr);
-            Version pluginVersion = new Version(currentVersion);
-
-            if (configVersion.compareTo(pluginVersion) >= 0) {
-                return; // No update needed
-            }
-
-            if (!configVersionStr.equals("0.0.0")) {
-                plugin.debug("Updating " + language + " " + fileType.getFileName() +
-                        " from version " + configVersionStr + " to " + currentVersion);
-            }
-
-            // Store user's current values
-            Map<String, Object> userValues = flattenConfig(currentConfig);
-
-            // Create temp file with new default config
-            File tempFile = new File(plugin.getDataFolder(),
-                    "language/" + language + "/" + fileType.getFileName().replace(".yml", "_new.yml"));
-            createDefaultLanguageFileWithHeader(language, tempFile, fileType);
-
-            FileConfiguration newConfig = YamlConfiguration.loadConfiguration(tempFile);
-            newConfig.set(LANGUAGE_VERSION_KEY, currentVersion);
-
-            // Check if there are actual differences before creating backup
-            boolean configDiffers = hasConfigDifferences(userValues, newConfig);
-
-            if (configDiffers) {
-                File backupFile = new File(plugin.getDataFolder(),
-                        "language/" + language + "/" + fileType.getFileName().replace(".yml", "_backup_" + configVersionStr + ".yml"));
-                Files.copy(languageFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                plugin.debug(language + " " + fileType.getFileName() + " backup created at " + backupFile.getName());
-            } else {
-                if (!configVersionStr.equals("0.0.0")) {
-                    plugin.debug("No significant changes detected in " + language + " " +
-                            fileType.getFileName() + ", skipping backup creation");
+                switch (type) {
+                    // items.yml: only top up the '<section>.default' keys; leave per-mob overrides alone.
+                    case ITEMS -> YamlMigrator.migrate(langFile, plugin.getResource(resource), renames,
+                            ConfigMigrations.ITEM_DEFAULTS, false, plugin.getLogger());
+                    // Which parts of a message to send is the owner's choice. Once they have a
+                    // message, its components are left alone, so deleting 'message' to leave only
+                    // 'action_bar' sticks instead of coming back and sending both.
+                    case MESSAGES -> YamlMigrator.migrate(langFile, plugin.getResource(resource), renames, null, true,
+                            YamlMigrator.OwnedSection.restoredWhenAbsent(LanguageUpdater::isMessageEntry),
+                            plugin.getLogger());
+                    case GUI, FORMATTING -> YamlMigrator.migrate(langFile, plugin.getResource(resource), renames,
+                            plugin.getLogger());
                 }
             }
-
-            // Apply user values and save
-            applyUserValues(newConfig, userValues);
-            newConfig.save(languageFile);
-            tempFile.delete();
-
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to update " + language + " " + fileType.getFileName() + ": " + e.getMessage());
-            e.printStackTrace();
         }
     }
 
-    /**
-     * Create a default language file with a version header
-     */
-    private void createDefaultLanguageFileWithHeader(String language, File destinationFile, LanguageFileType fileType) {
-        try (InputStream in = plugin.getResource("language/" + language + "/" + fileType.getFileName())) {
-            if (in != null) {
-                List<String> defaultLines = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))
-                        .lines()
-                        .toList();
-
-                List<String> newLines = new ArrayList<>();
-                newLines.add("# Language file version - Do not modify this value");
-                newLines.add(LANGUAGE_VERSION_KEY + ": " + currentVersion);
-                newLines.add("");
-                newLines.addAll(defaultLines);
-
-                destinationFile.getParentFile().mkdirs();
-                Files.write(destinationFile.toPath(), newLines, StandardCharsets.UTF_8);
-            } else {
-                plugin.getLogger().warning("Default " + fileType.getFileName() + " for " + language +
-                        " not found in the plugin's resources.");
-
-                // Create empty file with just version
-                destinationFile.getParentFile().mkdirs();
-
-                // Create basic YAML with just the version
-                YamlConfiguration emptyConfig = new YamlConfiguration();
-                emptyConfig.set(LANGUAGE_VERSION_KEY, currentVersion);
-                emptyConfig.set("_note", "This is an empty " + fileType.getFileName() +
-                        " created because no default was found in the plugin resources.");
-                emptyConfig.save(destinationFile);
-            }
-        } catch (IOException e) {
-            plugin.getLogger().severe("Failed to create default language file " + fileType.getFileName() +
-                    " for " + language + ": " + e.getMessage());
-            e.printStackTrace();
-        }
-    }
+    /** The parts a single message is built from. A section holding any of these is one message. */
+    private static final Set<String> MESSAGE_COMPONENTS =
+            Set.of("message", "title", "subtitle", "action_bar", "sound", "enabled");
 
     /**
-     * Determines if there are actual differences between old and new configs
+     * True when {@code path} is one message rather than a group of them.
+     *
+     * <p>Messages sit at different depths: {@code general.inventory_full} under its topic,
+     * {@code command.list.no_spawners_found} under the command it belongs to. Those group sections
+     * must not count: locking {@code command.list} as a whole would keep a message added to it by a
+     * later update from ever reaching the file, which is the missing-key warning this is meant to
+     * avoid. Asking what a section directly contains identifies a message at any depth.</p>
      */
-    private boolean hasConfigDifferences(Map<String, Object> userValues, FileConfiguration newConfig) {
-        // Get all paths from new config (excluding version key)
-        Map<String, Object> newConfigMap = flattenConfig(newConfig);
-
-        // Check for removed or changed keys
-        for (Map.Entry<String, Object> entry : userValues.entrySet()) {
-            String path = entry.getKey();
-            Object oldValue = entry.getValue();
-
-            // Skip version key
-            if (path.equals(LANGUAGE_VERSION_KEY)) continue;
-
-            // Check if path no longer exists
-            if (!newConfig.contains(path)) {
-                return true; // Found a removed path
-            }
-
-            // Check if default value changed
-            Object newDefaultValue = newConfig.get(path);
-            if (newDefaultValue != null && !newDefaultValue.equals(oldValue)) {
-                return true; // Default value changed
+    private static boolean isMessageEntry(YamlConfiguration defaults, String path) {
+        ConfigurationSection section = defaults.getConfigurationSection(path);
+        if (section == null) return false;
+        for (String child : section.getKeys(false)) {
+            if (MESSAGE_COMPONENTS.contains(child) && !section.isConfigurationSection(child)) {
+                return true;
             }
         }
-
-        // Check for new keys
-        for (String path : newConfigMap.keySet()) {
-            if (!path.equals(LANGUAGE_VERSION_KEY) && !userValues.containsKey(path)) {
-                return true; // Found a new path
-            }
-        }
-
-        return false; // No significant differences
-    }
-
-    /**
-     * Flattens a configuration section into a map of path -> value
-     */
-    private Map<String, Object> flattenConfig(ConfigurationSection config) {
-        Map<String, Object> result = new HashMap<>();
-        for (String key : config.getKeys(true)) {
-            if (!config.isConfigurationSection(key)) {
-                result.put(key, config.get(key));
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Applies the user values to the new config
-     */
-    private void applyUserValues(FileConfiguration newConfig, Map<String, Object> userValues) {
-        for (Map.Entry<String, Object> entry : userValues.entrySet()) {
-            String path = entry.getKey();
-            Object value = entry.getValue();
-
-            // Don't override version key
-            if (path.equals(LANGUAGE_VERSION_KEY)) continue;
-
-            if (newConfig.contains(path)) {
-                newConfig.set(path, value);
-            } else {
-                plugin.getLogger().fine("Config path '" + path + "' from old config no longer exists in new config");
-            }
-        }
+        return false;
     }
 }

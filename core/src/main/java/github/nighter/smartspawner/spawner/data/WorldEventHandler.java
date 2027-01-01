@@ -8,7 +8,6 @@ import org.bukkit.World;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.event.world.WorldSaveEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
@@ -41,23 +40,12 @@ public class WorldEventHandler implements Listener {
     }
 
     /**
-     * Called when a world is initialized (before it's fully loaded)
-     */
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onWorldInit(WorldInitEvent event) {
-        World world = event.getWorld();
-        plugin.debug("World initialized: " + world.getName());
-    }
-
-    /**
      * Called when a world is fully loaded and ready for use
      */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldLoad(WorldLoadEvent event) {
         World world = event.getWorld();
         String worldName = world.getName();
-
-        plugin.debug("World loaded: " + worldName);
 
         // Mark world as processed
         processedWorlds.add(worldName);
@@ -78,10 +66,9 @@ public class WorldEventHandler implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldSave(WorldSaveEvent event) {
         World world = event.getWorld();
-        plugin.debug("World saving: " + world.getName());
 
         // Flush any pending spawner changes for this world
-        plugin.getSpawnerFileHandler().flushChanges();
+        plugin.getSpawnerStorage().flushChanges();
     }
 
     /**
@@ -92,16 +79,15 @@ public class WorldEventHandler implements Listener {
         World world = event.getWorld();
         String worldName = world.getName();
 
-        plugin.debug("World unloading: " + worldName);
-
         // Remove world from processed set
         processedWorlds.remove(worldName);
 
+        // Flush pending changes before removing runtime references.
+        // Storage handlers save modified spawners by resolving them from SpawnerManager.
+        plugin.getSpawnerStorage().flushChanges();
+
         // Unload spawners from this world
         unloadSpawnersFromWorld(worldName);
-
-        // Save any pending changes before unloading
-        plugin.getSpawnerFileHandler().flushChanges();
     }
 
     /**
@@ -113,10 +99,9 @@ public class WorldEventHandler implements Listener {
         }
 
         initialLoadAttempted = true;
-        plugin.debug("Attempting initial spawner load...");
 
         // Load spawner data from file
-        Map<String, SpawnerData> allSpawnerData = plugin.getSpawnerFileHandler().loadAllSpawnersRaw();
+        Map<String, SpawnerData> allSpawnerData = plugin.getSpawnerStorage().loadAllSpawnersRaw();
 
         int loadedCount = 0;
         int pendingCount = 0;
@@ -126,9 +111,20 @@ public class WorldEventHandler implements Listener {
             SpawnerData spawner = entry.getValue();
 
             if (spawner != null) {
-                // Successfully loaded spawner
-                plugin.getSpawnerManager().addSpawnerToIndexes(spawnerId, spawner);
-                loadedCount++;
+                String worldName = spawner.getSpawnerLocation() != null && spawner.getSpawnerLocation().getWorld() != null
+                        ? spawner.getSpawnerLocation().getWorld().getName()
+                        : null;
+
+                if (worldName != null && Bukkit.getWorld(worldName) != null) {
+                    plugin.getSpawnerManager().addSpawnerToIndexes(spawnerId, spawner);
+                    loadedCount++;
+                } else {
+                    PendingSpawnerData pending = loadPendingSpawnerFromFile(spawnerId);
+                    if (pending != null) {
+                        pendingSpawners.put(spawnerId, pending);
+                        pendingCount++;
+                    }
+                }
             } else {
                 // Spawner couldn't be loaded, likely due to missing world
                 // Store as pending for later loading
@@ -166,24 +162,18 @@ public class WorldEventHandler implements Listener {
 
             if (pending != null && worldName.equals(pending.worldName)) {
                 // Try to load this spawner now that its world is available
-                SpawnerData spawner = plugin.getSpawnerFileHandler().loadSpecificSpawner(spawnerId);
+                SpawnerData spawner = plugin.getSpawnerStorage().loadSpecificSpawner(spawnerId);
 
                 if (spawner != null) {
                     plugin.getSpawnerManager().addSpawnerToIndexes(spawnerId, spawner);
                     pendingSpawners.remove(spawnerId);
                     loadedCount++;
-                    plugin.debug("Loaded pending spawner " + spawnerId + " for world " + worldName);
                 }
             }
         }
 
         if (loadedCount > 0) {
             logger.info("Loaded " + loadedCount + " pending spawners for world: " + worldName);
-
-            // Restart hoppers for the spawners in this world
-            if (plugin.getHopperHandler() != null) {
-                plugin.getHopperHandler().restartAllHoppers();
-            }
         }
     }
 
@@ -191,19 +181,16 @@ public class WorldEventHandler implements Listener {
      * Unload all spawners from a specific world
      */
     private void unloadSpawnersFromWorld(String worldName) {
-        Set<SpawnerData> worldSpawners = plugin.getSpawnerManager().getSpawnersInWorld(worldName);
-
-        if (worldSpawners != null && !worldSpawners.isEmpty()) {
-            int unloadedCount = 0;
-
-            for (SpawnerData spawner : new HashSet<>(worldSpawners)) {
-                // Remove hologram and cleanup
-                spawner.removeHologram();
-                unloadedCount++;
-            }
-
-            logger.info("Unloaded " + unloadedCount + " spawners from world: " + worldName);
+        Set<String> unloadedSpawnerIds = plugin.getSpawnerManager().unloadSpawnersInWorld(worldName);
+        if (unloadedSpawnerIds.isEmpty()) {
+            return;
         }
+
+        for (String spawnerId : unloadedSpawnerIds) {
+            pendingSpawners.put(spawnerId, new PendingSpawnerData(worldName));
+        }
+
+        logger.info("Unloaded " + unloadedSpawnerIds.size() + " spawners from world: " + worldName);
     }
 
     /**
@@ -211,15 +198,18 @@ public class WorldEventHandler implements Listener {
      */
     private PendingSpawnerData loadPendingSpawnerFromFile(String spawnerId) {
         try {
-            String locationString = plugin.getSpawnerFileHandler().getRawLocationString(spawnerId);
+            String locationString = plugin.getSpawnerStorage().getRawLocationString(spawnerId);
             if (locationString != null) {
                 String[] locParts = locationString.split(",");
                 if (locParts.length >= 1) {
-                    return new PendingSpawnerData(spawnerId, locParts[0]);
+                    String worldName = locParts[0].trim();
+                    if (!worldName.isEmpty()) {
+                        return new PendingSpawnerData(worldName);
+                    }
                 }
             }
         } catch (Exception e) {
-            plugin.debug("Error loading pending spawner data for " + spawnerId + ": " + e.getMessage());
+            // Could not resolve the spawner's world; leave it unloaded.
         }
 
         return null;
@@ -243,11 +233,9 @@ public class WorldEventHandler implements Listener {
      * Simple data class to store basic spawner information for pending loading
      */
     private static class PendingSpawnerData {
-        final String spawnerId;
         final String worldName;
 
-        PendingSpawnerData(String spawnerId, String worldName) {
-            this.spawnerId = spawnerId;
+        PendingSpawnerData(String worldName) {
             this.worldName = worldName;
         }
     }

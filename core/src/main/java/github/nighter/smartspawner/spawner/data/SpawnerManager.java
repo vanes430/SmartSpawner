@@ -2,8 +2,12 @@ package github.nighter.smartspawner.spawner.data;
 
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.Scheduler;
+import github.nighter.smartspawner.spawner.data.storage.SpawnerStorage;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
+import github.nighter.smartspawner.spawner.config.SpawnerDisplayConfigurator;
 import org.bukkit.*;
+import org.bukkit.block.Block;
+import org.bukkit.block.CreatureSpawner;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -12,13 +16,13 @@ public class SpawnerManager {
     private final Map<String, SpawnerData> spawners = new ConcurrentHashMap<>();
     private final Map<LocationKey, SpawnerData> locationIndex = new HashMap<>();
     private final Map<String, Set<SpawnerData>> worldIndex = new HashMap<>();
-    private final SpawnerFileHandler spawnerFileHandler;
+    private final SpawnerStorage spawnerStorage;
     // Set to keep track of confirmed ghost spawners to avoid repeated checks
     private final Set<String> confirmedGhostSpawners = ConcurrentHashMap.newKeySet();
 
     public SpawnerManager(SmartSpawner plugin) {
         this.plugin = plugin;
-        this.spawnerFileHandler = plugin.getSpawnerFileHandler();
+        this.spawnerStorage = plugin.getSpawnerStorage();
         // Initialize without loading spawners - let WorldEventHandler manage loading
         initializeWithoutLoading();
     }
@@ -50,7 +54,7 @@ public class SpawnerManager {
             return Objects.hash(world, x, y, z);
         }
     }
-
+    
     public void reloadSpawnerDrops() {
         List<SpawnerData> allSpawners = getAllSpawners();
         for (SpawnerData spawner : allSpawners) {
@@ -69,11 +73,28 @@ public class SpawnerManager {
             try {
                 spawner.loadConfigurationValues();
                 spawner.recalculateAfterConfigReload();
+                refreshSpawnerDisplay(spawner);
             } catch (Exception e) {
                 plugin.getLogger().warning("Failed to reload config for spawner " +
                         spawner.getSpawnerId() + ": " + e.getMessage());
             }
         }
+    }
+
+    private void refreshSpawnerDisplay(SpawnerData spawner) {
+        Location location = spawner.getSpawnerLocation();
+        Scheduler.runLocationTask(location, () -> {
+            Block block = location.getBlock();
+            if (block.getType() != Material.SPAWNER || !(block.getState(false) instanceof CreatureSpawner state)) {
+                return;
+            }
+            if (spawner.isItemSpawner()) {
+                SpawnerDisplayConfigurator.applyItem(plugin, state, spawner.getConfigName(), spawner.getSpawnedItemMaterial());
+            } else {
+                SpawnerDisplayConfigurator.applyMob(plugin, state, spawner.getConfigName(), spawner.getEntityType());
+            }
+            state.update(true, false);
+        });
     }
 
     public void addSpawner(String id, SpawnerData spawner) {
@@ -85,7 +106,7 @@ public class SpawnerManager {
         worldIndex.computeIfAbsent(worldName, k -> new HashSet<>()).add(spawner);
 
         // Queue for saving
-        spawnerFileHandler.queueSpawnerForSaving(id);
+        spawnerStorage.queueSpawnerForSaving(id);
     }
 
     public void removeSpawner(String id) {
@@ -150,6 +171,33 @@ public class SpawnerManager {
         return worldIndex.get(worldName);
     }
 
+    /**
+     * Removes all spawners belonging to a world from in-memory indexes.
+     * Used when a world unloads so runtime memory only contains active worlds.
+     *
+     * @param worldName world being unloaded
+     * @return IDs of removed spawners for deferred reloading
+     */
+    public Set<String> unloadSpawnersInWorld(String worldName) {
+        Set<SpawnerData> worldSpawners = worldIndex.get(worldName);
+        if (worldSpawners == null || worldSpawners.isEmpty()) {
+            return Collections.emptySet();
+        }
+
+        Set<String> removedSpawnerIds = new HashSet<>();
+        Set<SpawnerData> snapshot = new HashSet<>(worldSpawners);
+
+        for (SpawnerData spawner : snapshot) {
+            spawner.removeHologram();
+            removedSpawnerIds.add(spawner.getSpawnerId());
+            spawners.remove(spawner.getSpawnerId());
+            locationIndex.entrySet().removeIf(entry -> entry.getValue() == spawner);
+        }
+
+        worldIndex.remove(worldName);
+        return removedSpawnerIds;
+    }
+
     public void initializeWithoutLoading() {
         // Clear existing data
         spawners.clear();
@@ -196,8 +244,7 @@ public class SpawnerManager {
 
                 Scheduler.runTask(() -> {
                     removeSpawner(spawnerId);
-                    spawnerFileHandler.markSpawnerDeleted(spawnerId);
-                    plugin.debug("Removed ghost spawner " + spawnerId);
+                    spawnerStorage.markSpawnerDeleted(spawnerId);
                 });
             });
         }
@@ -209,11 +256,11 @@ public class SpawnerManager {
      * @param spawnerId The ID of the modified spawner
      */
     public void markSpawnerModified(String spawnerId) {
-        spawnerFileHandler.markSpawnerModified(spawnerId);
+        spawnerStorage.markSpawnerModified(spawnerId);
     }
 
     public void markSpawnerDeleted(String spawnerId) {
-        spawnerFileHandler.markSpawnerDeleted(spawnerId);
+        spawnerStorage.markSpawnerDeleted(spawnerId);
     }
 
     /**
@@ -222,7 +269,7 @@ public class SpawnerManager {
      * @param spawnerId The ID of the spawner to save
      */
     public void queueSpawnerForSaving(String spawnerId) {
-        spawnerFileHandler.queueSpawnerForSaving(spawnerId);
+        spawnerStorage.queueSpawnerForSaving(spawnerId);
     }
 
     // ===============================================================

@@ -1,0 +1,96 @@
+# SmartSpawner items and holograms
+# Full guide: https://docs.smartspawner.site/docs/language
+# Colours: MiniMessage (<red>, <#5DB5F1>, <gradient:#5DB5F1:#FFFFFF>) or legacy (&c, &#5DB5F1).
+# A mob or material section overrides default key by key. Keys it leaves out come from default.
+
+# {entity} {entity_small} {exp} {loot_items}. One line of {loot_items}: {amount} {item_name} {chance}
+smart_spawner:
+  default:
+    name: '<#5db5f1>{entity} Spawner'
+    loot_items: '  <#ecf0f1> • {amount}x {item_name} <#3498db>(%{chance})'
+    loot_items_empty: '  <#ecf0f1> •  Yok'
+    lore:
+      - ''
+      - ' <#5db5f1> Detay:'
+      - '  <#ecf0f1> • <white>Verilen XP: <green>{exp}'
+      - ''
+      - ' <#5db5f1> Düşenler:'
+      - '{loot_items}'
+      - ''
+  PIG:
+    name: '<#ff77b7>{entity} Spawner'
+    loot_items: '  <#fff0f7> • {amount}x {item_name} <#ff8fc7>(%{chance})'
+    loot_items_empty: '  <#fff0f7> •  Yok'
+    lore:
+      - ''
+      - ' <#ff77b7> Detay:'
+      - '  <#fff0f7> • <white>Verilen XP: <#ff8fc7>{exp}'
+      - ''
+      - ' <#ff77b7> Düşenler:'
+      - '{loot_items}'
+      - ''
+  BLAZE:
+    name: '<#ffb300>{entity} Spawner'
+    loot_items: '  <#fff4cc> • {amount}x {item_name} <#ffc107>(%{chance})'
+    loot_items_empty: '  <#fff4cc> •  Yok'
+    lore:
+      - ''
+      - ' <#ffb300> Detay:'
+      - '  <#fff4cc> • <white>Verilen XP: <#ffd54f>{exp}'
+      - ''
+      - ' <#ffb300> Düşenler:'
+      - '{loot_items}'
+      - ''
+
+# {entity} {entity_small} {exp} {loot_items}. One line of {loot_items}: {amount} {item_name} {chance}
+item_spawner:
+  default:
+    name: '<#5db5f1>{entity} Spawner'
+    loot_items: '  <#ecf0f1> • {amount}x {item_name} <#3498db>(%{chance})'
+    loot_items_empty: '  <#ecf0f1> •  Yok'
+    lore:
+      - ''
+      - ' <#5db5f1> Detay:'
+      - '  <#ecf0f1> • <white>Verilen XP: <green>{exp}'
+      - ''
+      - ' <#5db5f1> Düşenler:'
+      - '{loot_items}'
+      - ''
+  DIAMOND:
+    name: '<#00e5ff>{entity} Spawner'
+    loot_items: '  <#eafdff> • {amount}x {item_name} <#00b8d4>(%{chance})'
+    loot_items_empty: '  <#eafdff> •  Yok'
+    lore:
+      - ''
+      - ' <#00e5ff> Detay:'
+      - '  <#eafdff> • <white>Verilen XP: <#00b8d4>{exp}'
+      - ''
+      - ' <#00e5ff> Düşenler:'
+      - '{loot_items}'
+      - ''
+  AMETHYST_SHARD:
+    name: '<#b66cff>{entity} Spawner'
+    loot_items: '  <#f5ecff> • {amount}x {item_name} <#d6a5ff>(%{chance})'
+    loot_items_empty: '  <#f5ecff> •  Yok'
+    lore:
+      - ''
+      - ' <#b66cff> Detay:'
+      - '  <#f5ecff> • <white>Verilen XP: <#d6a5ff>{exp}'
+      - ''
+      - ' <#b66cff> Düşenler:'
+      - '{loot_items}'
+      - ''
+
+# {entity} {entity_small}. Delete this section to keep the game's own name for vanilla spawners.
+vanilla_spawner:
+  default:
+    name: '{entity} Spawner'
+    lore:
+
+# Lines above each spawner when holograms are on.
+# {entity} {entity_small} {stack_size} {current_exp} {max_exp} {used_slots} {max_slots} {percent_storage_decimal} {percent_storage_rounded} {percent_exp_decimal} {percent_exp_rounded}
+hologram:
+  lines:
+    - '[<#e6e6fa>{stack_size}] <#3498db>{entity} Spawner'
+    - '<#5dade2>• <#e6e6fa>XP: <#37eb9a>{current_exp}<#e6e6fa>/<#37eb9a>{max_exp}'
+    - '<#5dade2>• <#e6e6fa>Eşyalar: <#37eb9a>{used_slots}<#e6e6fa>/<#37eb9a>{max_slots}'

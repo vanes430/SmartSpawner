@@ -3,11 +3,12 @@ package github.nighter.smartspawner.commands.reload;
 import com.mojang.brigadier.context.CommandContext;
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.commands.BaseSubCommand;
+import github.nighter.smartspawner.config.Config;
+import github.nighter.smartspawner.updates.LanguageRestructure;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import org.bukkit.command.CommandSender;
 import org.jspecify.annotations.NullMarked;
 
-import java.util.Map;
 
 @NullMarked
 public class ReloadSubCommand extends BaseSubCommand {
@@ -41,12 +42,7 @@ public class ReloadSubCommand extends BaseSubCommand {
 
     private void reloadAll(CommandSender sender) {
         try {
-            plugin.getMessageService().sendMessage(sender, "reload_command_start");
-
-            // Log current cache stats for debugging
-            if (plugin.getConfig().getBoolean("debug", false)) {
-                logCacheStats();
-            }
+            plugin.getMessageService().sendMessage(sender, "command.reload.start");
 
             // Clear all caches first to avoid using stale data during reload
             plugin.getSpawnerItemFactory().clearAllCaches();
@@ -54,15 +50,34 @@ public class ReloadSubCommand extends BaseSubCommand {
 
             // Reload all configurations
             plugin.reloadConfig();
+            Config.reload(plugin);
+            // Parsed times are cached; clear before spawners re-read their delay below.
+            plugin.getTimeFormatter().clearCache();
 
             // Reload components in dependency order
             plugin.setUpHopperHandler();
             plugin.getItemPriceManager().reload();
             plugin.getSpawnerSettingsConfig().reload();
+            plugin.getItemSpawnerSettingsConfig().reload();
             plugin.getSpawnerManager().reloadSpawnerDropsAndConfigs();
+            // Old-format folders an owner dropped in, then the top-up, then the reload that reads them.
+            LanguageRestructure.run(plugin);
+            plugin.getLanguageUpdater().checkAndUpdateLanguageFiles();
             plugin.getLanguageManager().reloadLanguages();
+
+            // Reload GUI layout config FIRST (before MenuUI and ClickManager)
+            plugin.getGuiLayoutConfig().loadLayout();
+            plugin.getGuiButtonInteractionService().clear();
+
+            // Then reload MenuUI and ClickManager (which depend on GUI layout)
             plugin.getSpawnerMenuUI().loadConfig();
             
+            // Reload cached config values in click manager
+            if (plugin.getSpawnerClickManager() != null) {
+                plugin.getSpawnerClickManager().loadConfig();
+            }
+            plugin.getSpawnerExplosionListener().loadConfig();
+
             // Recheck timer placeholders after language reload to detect GUI configuration changes
             plugin.getSpawnerGuiViewManager().recheckTimerPlaceholders();
 
@@ -71,24 +86,16 @@ public class ReloadSubCommand extends BaseSubCommand {
             plugin.getSpawnerManager().reloadAllHolograms();
             plugin.reload();
 
-            // Log new cache stats after reload if in debug mode
-            if (plugin.getConfig().getBoolean("debug", false)) {
-                logCacheStats();
+            // After plugin.reload(), which clears the parsed-time cache the autosave interval uses.
+            if (plugin.getSpawnerStorage() != null) {
+                plugin.getSpawnerStorage().reloadSettings();
             }
 
-            plugin.getMessageService().sendMessage(sender, "reload_command_success");
+            plugin.getMessageService().sendMessage(sender, "command.reload.success");
         } catch (Exception e) {
             plugin.getLogger().severe("Error during reload: " + e.getMessage());
             e.printStackTrace();
-            plugin.getMessageService().sendMessage(sender, "reload_command_error");
-        }
-    }
-
-    private void logCacheStats() {
-        Map<String, Object> stats = plugin.getLanguageManager().getCacheStats();
-        plugin.getLogger().info("Language cache statistics:");
-        for (Map.Entry<String, Object> entry : stats.entrySet()) {
-            plugin.getLogger().info("  " + entry.getKey() + ": " + entry.getValue());
+            plugin.getMessageService().sendMessage(sender, "command.reload.error");
         }
     }
 }

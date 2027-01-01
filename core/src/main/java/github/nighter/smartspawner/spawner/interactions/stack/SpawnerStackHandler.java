@@ -2,6 +2,7 @@ package github.nighter.smartspawner.spawner.interactions.stack;
 
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.api.events.SpawnerStackEvent;
+import github.nighter.smartspawner.config.Config;
 import github.nighter.smartspawner.hooks.protections.CheckStackBlock;
 import github.nighter.smartspawner.language.MessageService;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
@@ -27,12 +28,14 @@ public class SpawnerStackHandler {
 
     private final SmartSpawner plugin;
     private final MessageService messageService;
+    private final github.nighter.smartspawner.spawner.data.SpawnerManager spawnerManager;
     private final Map<UUID, Long> lastStackTime;
     private final Map<Location, UUID> stackLocks;
 
     public SpawnerStackHandler(SmartSpawner plugin) {
         this.plugin = plugin;
         this.messageService = plugin.getMessageService();
+        this.spawnerManager = plugin.getSpawnerManager();
         this.lastStackTime = new ConcurrentHashMap<>();
         this.stackLocks = new ConcurrentHashMap<>();
 
@@ -51,6 +54,12 @@ public class SpawnerStackHandler {
     }
 
     public void handleSpawnerStacking(Player player, Block block, SpawnerData spawnerData, ItemStack itemInHand) {
+        // Block stacking while a sell is in progress
+        if (spawnerData.isSelling()) {
+            messageService.sendMessage(player, "general.action_in_progress");
+            return;
+        }
+
         // Anti-spam check
         if (isOnCooldown(player)) {
             return;
@@ -62,7 +71,8 @@ public class SpawnerStackHandler {
         }
 
         try {
-            handleSpawnerStack(player, spawnerData, itemInHand, player.isSneaking());
+            boolean stackAll = player.isSneaking() && Config.get().isSneakStackEnabled();
+            handleSpawnerStack(player, spawnerData, itemInHand, stackAll);
         } finally {
             releaseStackLock(block.getLocation());
             updateLastStackTime(player);
@@ -99,7 +109,7 @@ public class SpawnerStackHandler {
 
         // Check if either the target or the item is a vanilla spawner
         if (SpawnerTypeChecker.isVanillaSpawner(itemInHand)) {
-            messageService.sendMessage(player, "spawner_invalid");
+            messageService.sendMessage(player, "stack.different_type");
             return false;
         }
 
@@ -109,7 +119,13 @@ public class SpawnerStackHandler {
 
         // Both must be item spawners or both must be regular spawners
         if (isItemSpawnerItem != isTargetItemSpawner) {
-            messageService.sendMessage(player, "spawner_different");
+            messageService.sendMessage(player, "stack.different_type");
+            return false;
+        }
+
+        String handConfigName = SpawnerTypeChecker.getConfigName(itemInHand);
+        if (handConfigName != null && !currentName(handConfigName, targetSpawner).equals(targetSpawner.getConfigName())) {
+            messageService.sendMessage(player, "stack.different_type");
             return false;
         }
 
@@ -119,7 +135,7 @@ public class SpawnerStackHandler {
             Material targetItemMaterial = targetSpawner.getSpawnedItemMaterial();
 
             if (handItemMaterial == null || targetItemMaterial == null || handItemMaterial != targetItemMaterial) {
-                messageService.sendMessage(player, "spawner_different");
+                messageService.sendMessage(player, "stack.different_type");
                 return false;
             }
         } else {
@@ -127,7 +143,7 @@ public class SpawnerStackHandler {
             // Always check the entity type directly without caching
             Optional<EntityType> handEntityTypeOpt = getEntityTypeFromItem(itemInHand);
             if (!handEntityTypeOpt.isPresent()) {
-                messageService.sendMessage(player, "spawner_invalid");
+                messageService.sendMessage(player, "stack.different_type");
                 return false;
             }
 
@@ -136,7 +152,7 @@ public class SpawnerStackHandler {
 
             // Verify types match
             if (handEntityType != targetEntityType) {
-                messageService.sendMessage(player, "spawner_different");
+                messageService.sendMessage(player, "stack.different_type");
                 return false;
             }
         }
@@ -147,7 +163,7 @@ public class SpawnerStackHandler {
         Map<String, String> placeholders = new HashMap<>();
         placeholders.put("max", String.valueOf(maxStackSize));
         if (currentStack >= maxStackSize) {
-            messageService.sendMessage(player, "spawner_stack_full", placeholders);
+            messageService.sendMessage(player, "stack.full", placeholders);
             return false;
         }
 
@@ -156,12 +172,12 @@ public class SpawnerStackHandler {
 
     private boolean hasStackPermissions(Player player, Location location) {
         if (!CheckStackBlock.CanPlayerPlaceBlock(player, location)) {
-            messageService.sendMessage(player, "spawner_protected");
+            // The protection plugin that denied the action shows its own message; avoid a duplicate.
             return false;
         }
 
         if (!player.hasPermission("smartspawner.stack")) {
-            messageService.sendMessage(player, "no_permission");
+            messageService.sendMessage(player, "command.no_permission");
             return false;
         }
 
@@ -193,19 +209,21 @@ public class SpawnerStackHandler {
         int spaceLeft = maxStackSize - currentStack;
 
         int amountToStack = stackAll ? Math.min(spaceLeft, itemAmount) : 1;
-
-        // Check chunk limits before proceeding
-        Location location = targetSpawner.getSpawnerLocation();
         int newStack = currentStack + amountToStack;
 
         if(SpawnerStackEvent.getHandlerList().getRegisteredListeners().length != 0) {
-            SpawnerStackEvent e = new SpawnerStackEvent(player, targetSpawner.getSpawnerLocation(), currentStack, newStack);
+            SpawnerStackEvent e = new SpawnerStackEvent(player, targetSpawner.getSpawnerLocation(), currentStack, newStack,
+                    SpawnerStackEvent.StackSource.PLACE, targetSpawner.getEntityType());
             Bukkit.getPluginManager().callEvent(e);
             if (e.isCancelled()) return false;
         }
 
         // Update spawner data
         targetSpawner.setStackSize(newStack);
+
+        // Mark spawner as modified for database save
+        spawnerManager.markSpawnerModified(targetSpawner.getSpawnerId());
+
         if (targetSpawner.getIsAtCapacity()) {
             targetSpawner.setIsAtCapacity(false);
         }
@@ -235,7 +253,7 @@ public class SpawnerStackHandler {
     }
 
     private void showStackAnimation(SpawnerData spawner, int newStack, Player player) {
-        if (plugin.getConfig().getBoolean("particle.spawner_stack", true)) {
+        if (Config.get().isSpawnerStackParticlesEnabled()) {
             Location loc = spawner.getSpawnerLocation();
             World world = loc.getWorld();
 
@@ -253,6 +271,21 @@ public class SpawnerStackHandler {
 
         Map<String, String> placeholders = new HashMap<>();
         placeholders.put("amount", String.valueOf(newStack));
-        messageService.sendMessage(player, "spawner_stack_success", placeholders);
+        messageService.sendMessage(player, "stack.success", placeholders);
+    }
+
+    /**
+     * The name a spawner item's stored name stands for today, so an item saved under a 1.8 name or an
+     * alias stacks with spawners placed after the rename. A name with no entry is compared as it is.
+     */
+    private String currentName(String storedName, SpawnerData target) {
+        if (target.isItemSpawner()) {
+            var definition = plugin.getItemSpawnerSettingsConfig().resolve(storedName);
+            return definition != null && definition.material() == target.getSpawnedItemMaterial()
+                    ? definition.name() : storedName;
+        }
+        var definition = plugin.getSpawnerSettingsConfig().resolve(storedName);
+        return definition != null && definition.entityType() == target.getEntityType()
+                ? definition.name() : storedName;
     }
 }

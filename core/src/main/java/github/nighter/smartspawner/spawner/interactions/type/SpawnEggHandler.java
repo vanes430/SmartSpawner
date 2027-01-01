@@ -23,9 +23,8 @@ import java.util.logging.Level;
  */
 public class SpawnEggHandler {
     private static final String PERMISSION_CHANGE_TYPE = "smartspawner.changetype";
-    private static final String NO_PERMISSION_KEY = "no_permission";
-    private static final String CHANGED_MESSAGE_KEY = "entity_changed";
-    private static final String INVALID_EGG_KEY = "invalid_egg";
+    private static final String NO_PERMISSION_KEY = "command.no_permission";
+    private static final String CHANGED_MESSAGE_KEY = "spawner.entity_changed";
     private static final String SPAWN_EGG_SUFFIX = "_SPAWN_EGG";
 
     private final SmartSpawner plugin;
@@ -72,10 +71,11 @@ public class SpawnEggHandler {
 
         if (optionalEntityType.isPresent()) {
             EntityType newType = optionalEntityType.get();
-            updateSpawner(player, spawner, spawnerData, newType);
-            consumeItemIfSurvival(player, spawnEgg);
-        } else {
-            messageService.sendMessage(player, INVALID_EGG_KEY);
+            // Only consume the egg if the change actually went through. A cancelled
+            // SpawnerEggChangeEvent leaves the spawner unchanged, so the egg must stay too.
+            if (updateSpawner(player, spawner, spawnerData, newType)) {
+                consumeItemIfSurvival(player, spawnEgg);
+            }
         }
     }
 
@@ -86,19 +86,23 @@ public class SpawnEggHandler {
      * @param spawner     The spawner to update
      * @param spawnerData The spawner data
      * @param newType     The new entity type
+     * @return {@code true} if the spawner was changed, {@code false} if a listener
+     *         cancelled {@link SpawnerEggChangeEvent}
      */
-    private void updateSpawner(Player player, CreatureSpawner spawner, SpawnerData spawnerData, EntityType newType) {
+    private boolean updateSpawner(Player player, CreatureSpawner spawner, SpawnerData spawnerData, EntityType newType) {
         if(SpawnerEggChangeEvent.getHandlerList().getRegisteredListeners().length != 0) {
             SpawnerEggChangeEvent e = new SpawnerEggChangeEvent(player, spawner.getLocation(), spawnerData.getEntityType(), newType);
             Bukkit.getPluginManager().callEvent(e);
-            if(e.isCancelled()) return;
+            if(e.isCancelled()) return false;
         }
 
         // Update spawner data
         spawnerData.setEntityType(newType);
+        spawnerData.updateLastInteractedPlayer(player.getName());
 
         // Update physical spawner
-        spawner.setSpawnedType(newType);
+        github.nighter.smartspawner.spawner.config.SpawnerDisplayConfigurator.applyMob(
+                plugin, spawner, spawnerData.getConfigName(), newType);
         spawner.update();
 
         // Notify player
@@ -106,6 +110,7 @@ public class SpawnEggHandler {
         placeholders.put("entity", languageManager.getFormattedMobName(newType));
         placeholders.put("ᴇɴᴛɪᴛʏ", languageManager.getSmallCaps(placeholders.get("entity")));
         messageService.sendMessage(player, CHANGED_MESSAGE_KEY, placeholders);
+        return true;
     }
 
     /**

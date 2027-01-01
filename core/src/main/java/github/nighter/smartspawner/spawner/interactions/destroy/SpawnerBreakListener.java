@@ -2,14 +2,16 @@ package github.nighter.smartspawner.spawner.interactions.destroy;
 
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.api.events.SpawnerPlayerBreakEvent;
-import github.nighter.smartspawner.extras.HopperHandler;
+import github.nighter.smartspawner.extras.HopperService;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
 import github.nighter.smartspawner.hooks.protections.CheckBreakBlock;
 import github.nighter.smartspawner.spawner.data.SpawnerManager;
+import github.nighter.smartspawner.spawner.gui.main.SpawnerMenuAction;
+import github.nighter.smartspawner.spawner.gui.synchronization.SpawnerGuiViewManager;
 import github.nighter.smartspawner.language.MessageService;
+import github.nighter.smartspawner.config.Config;
+import github.nighter.smartspawner.spawner.config.SpawnerSettingsConfig;
 import github.nighter.smartspawner.spawner.item.SpawnerItemFactory;
-import github.nighter.smartspawner.spawner.data.SpawnerFileHandler;
-import github.nighter.smartspawner.spawner.utils.SpawnerLocationLockManager;
 import lombok.Getter;
 import org.bukkit.*;
 import org.bukkit.block.Block;
@@ -28,25 +30,31 @@ import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 
 public class SpawnerBreakListener implements Listener {
     private static final int MAX_STACK_SIZE = 64;
-    private final SmartSpawner plugin;
+    private static final String DROP_CHANCE_BYPASS_PERMISSION = "smartspawner.break.bypassdropchance";
+    private final BreakPluginContext plugin;
     private final MessageService messageService;
     private final SpawnerManager spawnerManager;
-    private final HopperHandler hopperHandler;
     private final SpawnerItemFactory spawnerItemFactory;
-    private final SpawnerFileHandler spawnerFileHandler;
-    private final SpawnerLocationLockManager locationLockManager;
+    private Config breakConfig;
 
     public SpawnerBreakListener(SmartSpawner plugin) {
+        this(new SmartSpawnerBreakPluginContext(plugin));
+    }
+
+    SpawnerBreakListener(BreakPluginContext plugin) {
         this.plugin = plugin;
         this.messageService = plugin.getMessageService();
         this.spawnerManager = plugin.getSpawnerManager();
-        this.hopperHandler = plugin.getHopperHandler();
         this.spawnerItemFactory = plugin.getSpawnerItemFactory();
-        this.spawnerFileHandler = plugin.getSpawnerFileHandler();
-        this.locationLockManager = plugin.getSpawnerLocationLockManager();
+        loadConfig();
+    }
+
+    public void loadConfig() {
+        this.breakConfig = Config.get();
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -59,135 +67,155 @@ public class SpawnerBreakListener implements Listener {
             return;
         }
 
+        SpawnerRemovalService removalService = plugin.getSpawnerRemovalService();
+        if (removalService != null && removalService.isRemovalPending(location)) {
+            event.setCancelled(true);
+            messageService.sendMessage(player, "general.action_in_progress");
+            return;
+        }
+
         if (!CheckBreakBlock.CanPlayerBreakBlock(player, location)) {
             event.setCancelled(true);
             return;
         }
 
-        if (!plugin.getConfig().getBoolean("spawner_break.enabled", true)) {
+        if (!breakConfig.isBreakEnabled()) {
             event.setCancelled(true);
             return;
         }
 
         final SpawnerData spawner = spawnerManager.getSpawnerByLocation(location);
 
-        if (!plugin.getConfig().getBoolean("natural_spawner.breakable", false)) {
-            if (spawner == null) {
-                block.setType(Material.AIR);
-                event.setCancelled(true);
-                messageService.sendMessage(player, "natural_spawner_break_blocked");
-                return;
-            }
-        }
-
         if (!player.hasPermission("smartspawner.break")) {
             event.setCancelled(true);
-            messageService.sendMessage(player, "spawner_break_no_permission");
+            messageService.sendMessage(player, "break.no_permission");
             return;
         }
 
-        if (spawner != null) {
-            handleSmartSpawnerBreak(block, spawner, player);
-        } else {
-            CreatureSpawner creatureSpawner = (CreatureSpawner) block.getState(false);
-            if(callAPIEvent(player, block.getLocation(), 1)) {
+        if (!breakConfig.isNaturalBreakable()) {
+            if (spawner == null) {
+                block.setType(Material.AIR);
                 event.setCancelled(true);
                 return;
             }
-            handleVanillaSpawnerBreak(block, creatureSpawner, player);
+        }
+
+        boolean breakHandled;
+        if (spawner != null) {
+            breakHandled = handleSmartSpawnerBreak(block, spawner, player);
+        } else {
+            CreatureSpawner creatureSpawner = (CreatureSpawner) block.getState(false);
+            if(callAPIEvent(player, block.getLocation(), 1, creatureSpawner.getSpawnedType())) {
+                event.setCancelled(true);
+                return;
+            }
+            breakHandled = handleVanillaSpawnerBreak(block, creatureSpawner, player);
         }
 
         event.setCancelled(true);
-        cleanupAssociatedHopper(block);
+        if (breakHandled) {
+            cleanupAssociatedHopper(block);
+        }
     }
 
-    private void handleSmartSpawnerBreak(Block block, SpawnerData spawner, Player player) {
+    private boolean handleSmartSpawnerBreak(Block block, SpawnerData spawner, Player player) {
         Location location = block.getLocation();
         ItemStack tool = player.getInventory().getItemInMainHand();
 
         if (!validateBreakConditions(player, tool, spawner)) {
-            return;
+            return false;
         }
 
-        // Acquire location-based lock to prevent race conditions
-        // This prevents simultaneous GUI destack + pickaxe break duplication exploits
-        if (!locationLockManager.tryLock(location)) {
-            // Another break operation is already in progress
-            messageService.sendMessage(player, "spawner_break_in_progress");
-            return;
+        // Break handling runs on the block's region thread, so concurrent breaks of the
+        // same spawner are already serialized; re-verify the spawner is still the current one.
+        SpawnerData currentSpawner = spawnerManager.getSpawnerByLocation(location);
+        if (currentSpawner == null || !currentSpawner.getSpawnerId().equals(spawner.getSpawnerId())) {
+            // Spawner was removed/changed by another operation
+            return false;
         }
 
-        try {
-            // Re-verify spawner still exists after acquiring lock
-            SpawnerData currentSpawner = spawnerManager.getSpawnerByLocation(location);
-            if (currentSpawner == null || !currentSpawner.getSpawnerId().equals(spawner.getSpawnerId())) {
-                // Spawner was removed/changed by another operation
-                return;
+        // Block break while a sell is in progress
+        if (currentSpawner.isSelling()) {
+            messageService.sendMessage(player, "general.action_in_progress");
+            return false;
+        }
+
+        boolean wantsStackBreak = player.isSneaking() && currentSpawner.getStackSize() > 1;
+        boolean bypassDropChance = hasDropChanceBypass(player);
+        if (wantsStackBreak && breakConfig.isSneakBreakEnabled() && !bypassDropChance && hasSmartSpawnerDropChance(currentSpawner)) {
+            messageService.sendMessage(player, "break.sneak_blocked");
+            return false;
+        }
+
+        // Track player interaction for last interaction field
+        currentSpawner.updateLastInteractedPlayer(player.getName());
+
+        plugin.getSpawnerGuiViewManager().closeAllViewersInventory(currentSpawner);
+
+        SpawnerBreakResult result = processDrops(player, location, currentSpawner,
+                wantsStackBreak && breakConfig.isSneakBreakEnabled(), bypassDropChance);
+        if (!result.isSuccess()) {
+            return false;
+        }
+
+        if (result.isFullyRemoved()) {
+            // Option B: only trigger break-time auto claim/sell when the spawner is fully removed.
+            boolean cleanupDeferred = maybeAutoSellAndClaimExp(player, currentSpawner,
+                () -> applyBreakResult(block, currentSpawner, player, result));
+            if (!cleanupDeferred) {
+                applyBreakResult(block, currentSpawner, player, result);
             }
-
-            // Track player interaction for last interaction field
-            spawner.updateLastInteractedPlayer(player.getName());
-
-            plugin.getSpawnerGuiViewManager().closeAllViewersInventory(spawner);
-
-            SpawnerBreakResult result = processDrops(player, location, spawner, player.isSneaking(), block);
-
-            if (result.isSuccess()) {
-                if (player.getGameMode() != GameMode.CREATIVE) {
-                    reduceDurability(tool, player, result.getDurabilityLoss());
-                }
-            }
-        } finally {
-            locationLockManager.unlock(location);
+        } else {
+            applyBreakResult(block, currentSpawner, player, result);
         }
+
+        if (player.getGameMode() != GameMode.CREATIVE) {
+            reduceDurability(tool, player, result.getDurabilityLoss());
+        }
+        return true;
     }
 
-    private void handleVanillaSpawnerBreak(Block block, CreatureSpawner creatureSpawner, Player player) {
+    private boolean handleVanillaSpawnerBreak(Block block, CreatureSpawner creatureSpawner, Player player) {
         Location location = block.getLocation();
         ItemStack tool = player.getInventory().getItemInMainHand();
 
         if (!validateBreakConditions(player, tool, null)) {
-            return;
+            return false;
         }
 
-        // Acquire location-based lock for vanilla spawners too
-        if (!locationLockManager.tryLock(location)) {
-            messageService.sendMessage(player, "action_in_progress");
-            return;
+        // Runs on the block's region thread; re-check the block is still a spawner.
+        if (block.getType() != Material.SPAWNER) {
+            return false;
         }
 
-        try {
-            // Re-check block is still a spawner after acquiring lock
-            if (block.getType() != Material.SPAWNER) {
-                return;
-            }
+        EntityType entityType = creatureSpawner.getSpawnedType();
+        ItemStack spawnerItem;
+        if (breakConfig.isConvertNaturalToSmartSpawner()) {
+            spawnerItem = spawnerItemFactory.createSmartSpawnerItem(entityType);
+        } else {
+            spawnerItem = spawnerItemFactory.createVanillaSpawnerItem(entityType);
+        }
 
-            EntityType entityType = creatureSpawner.getSpawnedType();
-            ItemStack spawnerItem;
-            if (plugin.getConfig().getBoolean("natural_spawner.convert_to_smart_spawner", false)) {
-                spawnerItem = spawnerItemFactory.createSmartSpawnerItem(entityType);
-            } else {
-                spawnerItem = spawnerItemFactory.createVanillaSpawnerItem(entityType);
-            }
+        World world = location.getWorld();
+        if (world != null) {
+            block.setType(Material.AIR);
 
-            boolean directToInventory = plugin.getConfig().getBoolean("spawner_break.direct_to_inventory", false);
-
-            World world = location.getWorld();
-            if (world != null) {
-                block.setType(Material.AIR);
-
-                if (directToInventory) {
+            if (hasDropChanceBypass(player) || shouldDropSpawner(getNaturalSpawnerDropChance(entityType))) {
+                if (breakConfig.isDirectToInventory()) {
                     giveSpawnersToPlayer(player, 1, spawnerItem);
                     player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.5f, 1.2f);
                 } else {
-                    world.dropItemNaturally(location.toCenterLocation(), spawnerItem);
+                    world.dropItemNaturally(findSafeDropLocation(block, player), spawnerItem);
                 }
-
-                reduceDurability(tool, player, plugin.getConfig().getInt("spawner_break.durability_loss", 1));
+            } else {
+                messageService.sendMessage(player, "break.no_drop");
             }
-        } finally {
-            locationLockManager.unlock(location);
+
+            reduceDurability(tool, player, breakConfig.getDurabilityLoss());
+            return true;
         }
+
+        return false;
     }
 
     private boolean validateBreakConditions(Player player, ItemStack tool, SpawnerData spawner) {
@@ -196,19 +224,18 @@ public class SpawnerBreakListener implements Listener {
         }
 
         if (!player.hasPermission("smartspawner.break")) {
-            messageService.sendMessage(player, "spawner_break_no_permission");
+            messageService.sendMessage(player, "break.no_permission");
             return false;
         }
 
         if (!isValidTool(tool)) {
-            messageService.sendMessage(player, "spawner_break_required_tools");
+            messageService.sendMessage(player, "break.wrong_tool");
             return false;
         }
 
-        if (plugin.getConfig().getBoolean("spawner_break.silk_touch.required", true)) {
-            int requiredLevel = plugin.getConfig().getInt("spawner_break.silk_touch.level", 1);
-            if (tool.getEnchantmentLevel(Enchantment.SILK_TOUCH) < requiredLevel) {
-                messageService.sendMessage(player, "spawner_break_silk_touch_required");
+        if (breakConfig.isSilkTouchRequired()) {
+            if (tool.getEnchantmentLevel(Enchantment.SILK_TOUCH) < breakConfig.getSilkTouchLevel()) {
+                messageService.sendMessage(player, "break.silk_touch_required");
                 return false;
             }
         }
@@ -216,68 +243,142 @@ public class SpawnerBreakListener implements Listener {
         return true;
     }
 
-    private SpawnerBreakResult processDrops(Player player, Location location, SpawnerData spawner, boolean isCrouching, Block spawnerBlock) {
+    SpawnerBreakResult processDrops(Player player, Location location, SpawnerData spawner, boolean isCrouching,
+                                    boolean bypassDropChance) {
         final int currentStackSize = spawner.getStackSize();
-        final int durabilityLoss = plugin.getConfig().getInt("spawner_break.durability_loss", 1);
 
         World world = location.getWorld();
         if (world == null) {
-            return new SpawnerBreakResult(false, 0, durabilityLoss);
+            return new SpawnerBreakResult(false, 0, 0, breakConfig.getDurabilityLoss(), false, new ItemStack(Material.SPAWNER));
         }
 
         // Create the appropriate spawner item based on type
         ItemStack template;
         if (spawner.isItemSpawner()) {
-            template = spawnerItemFactory.createItemSpawnerItem(spawner.getSpawnedItemMaterial());
+            template = spawnerItemFactory.createItemSpawnerItem(
+                    spawner.getConfigName(), spawner.getSpawnedItemMaterial(), 1);
         } else {
-            EntityType entityType = spawner.getEntityType();
-            template = spawnerItemFactory.createSmartSpawnerItem(entityType);
+            template = spawnerItemFactory.createSmartSpawnerItem(
+                    spawner.getConfigName(), spawner.getEntityType(), 1);
         }
 
         int dropAmount;
-        boolean shouldDeleteSpawner = false;
+        boolean shouldDeleteSpawner;
+        int newStackSize = currentStackSize;
 
         if (isCrouching) {
             if (currentStackSize <= MAX_STACK_SIZE) {
                 dropAmount = currentStackSize;
-                if(callAPIEvent(player, location, dropAmount)) return new SpawnerBreakResult(false, dropAmount, 0);
+                shouldDeleteSpawner = true;
             } else {
                 dropAmount = MAX_STACK_SIZE;
-                if(callAPIEvent(player, location, dropAmount)) return new SpawnerBreakResult(false, dropAmount, 0);
-                spawner.setStackSize(currentStackSize - MAX_STACK_SIZE);
+                shouldDeleteSpawner = false;
+                newStackSize = currentStackSize - MAX_STACK_SIZE;
             }
         } else {
             dropAmount = 1;
-            if(callAPIEvent(player, location, dropAmount)) return new SpawnerBreakResult(false, dropAmount, 0);
-            if (currentStackSize <= 1) {
-                shouldDeleteSpawner = true;
-            } else {
-                spawner.setStackSize(currentStackSize - 1);
+            shouldDeleteSpawner = currentStackSize <= 1;
+            if (!shouldDeleteSpawner) {
+                newStackSize = currentStackSize - 1;
             }
         }
 
-        if (dropAmount == currentStackSize || shouldDeleteSpawner) {
+        if(callAPIEvent(player, location, dropAmount, spawner.getEntityType())) {
+            return new SpawnerBreakResult(false, dropAmount, 0, 0, false, template);
+        }
+
+        if (!shouldDeleteSpawner) {
+            spawner.setStackSize(newStackSize);
+        }
+
+        int actualDropAmount = bypassDropChance ? dropAmount : rollDroppedAmount(dropAmount, getSmartSpawnerDropChance(spawner));
+        return new SpawnerBreakResult(true, actualDropAmount, dropAmount, breakConfig.getDurabilityLoss(), shouldDeleteSpawner, template);
+    }
+
+    void applyBreakResult(Block spawnerBlock, SpawnerData spawner, Player player, SpawnerBreakResult result) {
+        if (result.isFullyRemoved()) {
             cleanupSpawner(spawnerBlock, spawner);
         } else {
             spawnerManager.markSpawnerModified(spawner.getSpawnerId());
         }
 
-        boolean directToInventory = plugin.getConfig().getBoolean("spawner_break.direct_to_inventory", false);
-
-        if (directToInventory) {
-            giveSpawnersToPlayer(player, dropAmount, template);
+        if (breakConfig.isDirectToInventory()) {
+            if (result.getDroppedAmount() <= 0) {
+                messageService.sendMessage(player, "break.no_drop");
+                return;
+            }
+            giveSpawnersToPlayer(player, result.getDroppedAmount(), result.getDropTemplate());
             player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.5f, 1.2f);
-        } else {
-            template.setAmount(dropAmount);
-            world.dropItemNaturally(location.toCenterLocation(), template.clone());
+            return;
         }
 
-        return new SpawnerBreakResult(true, dropAmount, durabilityLoss);
+        World world = spawnerBlock.getWorld();
+        if (world == null) {
+            return;
+        }
+
+        if (result.getDroppedAmount() <= 0) {
+            messageService.sendMessage(player, "break.no_drop");
+            return;
+        }
+
+        ItemStack dropItem = result.getDropTemplate().clone();
+        dropItem.setAmount(result.getDroppedAmount());
+        world.dropItemNaturally(findSafeDropLocation(spawnerBlock, player), dropItem);
     }
 
-    private boolean callAPIEvent(Player player, Location location, int dropAmount) {
+    private double getSmartSpawnerDropChance(SpawnerData spawner) {
+        SpawnerSettingsConfig settingsConfig = plugin.getSpawnerSettingsConfig();
+        if (settingsConfig == null) {
+            return 100.0;
+        }
+        return settingsConfig.getSpawnerDropChance(spawner.getConfigName(), spawner.getEntityType());
+    }
+
+    private boolean hasSmartSpawnerDropChance(SpawnerData spawner) {
+        SpawnerSettingsConfig settingsConfig = plugin.getSpawnerSettingsConfig();
+        return settingsConfig != null && settingsConfig.hasSpawnerDropChance(spawner.getConfigName(), spawner.getEntityType());
+    }
+
+    private boolean hasDropChanceBypass(Player player) {
+        return player.hasPermission(DROP_CHANCE_BYPASS_PERMISSION);
+    }
+
+    private double getNaturalSpawnerDropChance(EntityType entityType) {
+        return breakConfig.getNaturalSpawnerDropChance(entityType);
+    }
+
+    private boolean shouldDropSpawner(double dropChance) {
+        if (dropChance >= 100.0) {
+            return true;
+        }
+        if (dropChance <= 0.0) {
+            return false;
+        }
+        return ThreadLocalRandom.current().nextDouble(100.0) < dropChance;
+    }
+
+    private int rollDroppedAmount(int amount, double dropChance) {
+        if (amount <= 0 || dropChance <= 0.0) {
+            return 0;
+        }
+        if (dropChance >= 100.0) {
+            return amount;
+        }
+
+        int droppedAmount = 0;
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        for (int i = 0; i < amount; i++) {
+            if (random.nextDouble(100.0) < dropChance) {
+                droppedAmount++;
+            }
+        }
+        return droppedAmount;
+    }
+
+    private boolean callAPIEvent(Player player, Location location, int dropAmount, EntityType entityType) {
         if(SpawnerPlayerBreakEvent.getHandlerList().getRegisteredListeners().length != 0) {
-            SpawnerPlayerBreakEvent e = new SpawnerPlayerBreakEvent(player, location, dropAmount);
+            SpawnerPlayerBreakEvent e = new SpawnerPlayerBreakEvent(player, location, dropAmount, entityType);
             Bukkit.getPluginManager().callEvent(e);
             return e.isCancelled();
         }
@@ -315,25 +416,70 @@ public class SpawnerBreakListener implements Listener {
         String spawnerId = spawner.getSpawnerId();
         plugin.getRangeChecker().deactivateSpawner(spawner);
         spawnerManager.removeSpawner(spawnerId);
-        spawnerFileHandler.markSpawnerDeleted(spawnerId);
-
-        // Remove location lock to prevent memory leak
-        Location location = block.getLocation();
-        locationLockManager.removeLock(location);
+        spawnerManager.markSpawnerDeleted(spawnerId);
     }
 
-    private void cleanupAssociatedHopper(Block block) {
-        Block blockBelow = block.getRelative(BlockFace.DOWN);
-        if (blockBelow.getType() == Material.HOPPER && hopperHandler != null) {
-            hopperHandler.stopHopperTask(blockBelow.getLocation());
+    /**
+     * Finds a safe drop location for spawner items. Scans adjacent faces in priority order
+     * (down -> horizontal -> up) for true air blocks. If every side is blocked (including
+     * slab/partial-block scenarios), it falls back to dropping at the player's location.
+     */
+    private Location findSafeDropLocation(Block block, Player player) {
+        BlockFace[] priority = {
+            BlockFace.DOWN,
+            BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST,
+            BlockFace.UP
+        };
+        for (BlockFace face : priority) {
+            Block neighbor = block.getRelative(face);
+            if (isSafeItemDropSpace(neighbor)) {
+                return neighbor.getLocation().toCenterLocation();
+            }
         }
+
+        // Fully enclosed (including slab/partial-block cases) - drop near player instead.
+        return player.getLocation().toCenterLocation();
+    }
+
+    private boolean isSafeItemDropSpace(Block block) {
+        // Only true air blocks are considered safe. This rejects slabs/partial blocks.
+        return block.getType().isAir();
     }
 
     private boolean isValidTool(ItemStack tool) {
         if (tool == null) {
             return false;
         }
-        return plugin.getConfig().getStringList("spawner_break.required_tools").contains(tool.getType().name());
+        return breakConfig.isRequiredTool(tool.getType());
+    }
+
+    boolean maybeAutoSellAndClaimExp(Player player, SpawnerData spawner, Runnable onSellComplete) {
+        if (!breakConfig.isSellAndXpBreak()) {
+            return false;
+        }
+
+        SpawnerMenuAction menuAction = plugin.getSpawnerMenuAction();
+        if (menuAction != null && spawner.getSpawnerExp() > 0) {
+            menuAction.collectExpForPlayer(player, spawner);
+        }
+
+        if (!plugin.hasSellIntegration() || !player.hasPermission("smartspawner.sellall")) {
+            return false;
+        }
+
+        if (spawner.getVirtualInventory().getUsedSlots() > 0) {
+            // Serialize the spawner removal behind sell completion to avoid delete/modify races
+            // with the async sell task. The break itself must always proceed afterwards: auto-sell
+            // is a best-effort bonus, so a sell that removes nothing (items have no sell value, the
+            // API event cancelled it, or the economy deposit failed) must not block the player from
+            // breaking the spawner - just like a normal break, any remaining stored items are gone
+            // once the spawner is removed. sellAllItems guarantees the callback runs exactly once
+            // on the spawner's region/main thread.
+            plugin.getSpawnerSellManager().sellAllItems(player, spawner, onSellComplete);
+            return true;
+        }
+
+        return false;
     }
 
     private void giveSpawnersToPlayer(Player player, int amount, ItemStack template) {
@@ -348,25 +494,32 @@ public class SpawnerBreakListener implements Listener {
             for (ItemStack failedItem : failedItems.values()) {
                 player.getWorld().dropItemNaturally(player.getLocation().toCenterLocation(), failedItem);
             }
-            messageService.sendMessage(player, "inventory_full_items_dropped");
+            messageService.sendMessage(player, "general.inventory_full");
         }
 
         player.updateInventory();
     }
 
-    private static class SpawnerBreakResult {
+    static class SpawnerBreakResult {
         @Getter private final boolean success;
-        private final int droppedAmount;
+        @Getter private final int droppedAmount;
+        private final int removedAmount;
         private final int baseDurabilityLoss;
+        @Getter private final boolean fullyRemoved;
+        @Getter private final ItemStack dropTemplate;
 
-        public SpawnerBreakResult(boolean success, int droppedAmount, int baseDurabilityLoss) {
+        public SpawnerBreakResult(boolean success, int droppedAmount, int removedAmount, int baseDurabilityLoss,
+                                  boolean fullyRemoved, ItemStack dropTemplate) {
             this.success = success;
             this.droppedAmount = droppedAmount;
+            this.removedAmount = removedAmount;
             this.baseDurabilityLoss = baseDurabilityLoss;
+            this.fullyRemoved = fullyRemoved;
+            this.dropTemplate = dropTemplate.clone();
         }
 
         public int getDurabilityLoss() {
-            return droppedAmount * baseDurabilityLoss;
+            return removedAmount * baseDurabilityLoss;
         }
     }
 
@@ -388,26 +541,63 @@ public class SpawnerBreakListener implements Listener {
             return;
         }
 
-        SpawnerData spawner = spawnerManager.getSpawnerByLocation(block.getLocation());
-        if (spawner != null) {
-            messageService.sendMessage(player, "spawner_break_warning");
-        }
-
         if (isValidTool(tool)) {
-            if (plugin.getConfig().getBoolean("spawner_break.silk_touch.required", true)) {
-                int requiredLevel = plugin.getConfig().getInt("spawner_break.silk_touch.level", 1);
-                if (tool.getEnchantmentLevel(Enchantment.SILK_TOUCH) < requiredLevel) {
-                    messageService.sendMessage(player, "spawner_break_silk_touch_required");
+            if (breakConfig.isSilkTouchRequired()) {
+                if (tool.getEnchantmentLevel(Enchantment.SILK_TOUCH) < breakConfig.getSilkTouchLevel()) {
+                    messageService.sendMessage(player, "break.silk_touch_required");
                     return;
                 }
             }
 
             if (!player.hasPermission("smartspawner.break")) {
-                messageService.sendMessage(player, "spawner_break_no_permission");
+                messageService.sendMessage(player, "break.no_permission");
             }
 
         } else {
-            messageService.sendMessage(player, "spawner_break_required_tools");
+            messageService.sendMessage(player, "break.wrong_tool");
         }
+    }
+
+    public void cleanupAssociatedHopper(Block block) {
+        HopperService currentHopperService = plugin.getHopperService();
+        if (currentHopperService == null) {
+            return;
+        }
+
+        currentHopperService.getTracker().removeBelowSpawner(block);
+    }
+
+    interface BreakPluginContext {
+        MessageService getMessageService();
+        SpawnerManager getSpawnerManager();
+        HopperService getHopperService();
+        SpawnerItemFactory getSpawnerItemFactory();
+        SpawnerGuiViewManager getSpawnerGuiViewManager();
+        SpawnerSettingsConfig getSpawnerSettingsConfig();
+        boolean hasSellIntegration();
+        SpawnerMenuAction getSpawnerMenuAction();
+        github.nighter.smartspawner.spawner.sell.SpawnerSellManager getSpawnerSellManager();
+        github.nighter.smartspawner.spawner.lootgen.SpawnerRangeChecker getRangeChecker();
+        SpawnerRemovalService getSpawnerRemovalService();
+    }
+
+    private static final class SmartSpawnerBreakPluginContext implements BreakPluginContext {
+        private final SmartSpawner plugin;
+
+        private SmartSpawnerBreakPluginContext(SmartSpawner plugin) {
+            this.plugin = plugin;
+        }
+
+        @Override public MessageService getMessageService() { return plugin.getMessageService(); }
+        @Override public SpawnerManager getSpawnerManager() { return plugin.getSpawnerManager(); }
+        @Override public HopperService getHopperService() { return plugin.getHopperService(); }
+        @Override public SpawnerItemFactory getSpawnerItemFactory() { return plugin.getSpawnerItemFactory(); }
+        @Override public SpawnerGuiViewManager getSpawnerGuiViewManager() { return plugin.getSpawnerGuiViewManager(); }
+        @Override public SpawnerSettingsConfig getSpawnerSettingsConfig() { return plugin.getSpawnerSettingsConfig(); }
+        @Override public boolean hasSellIntegration() { return plugin.hasSellIntegration(); }
+        @Override public SpawnerMenuAction getSpawnerMenuAction() { return plugin.getSpawnerMenuAction(); }
+        @Override public github.nighter.smartspawner.spawner.sell.SpawnerSellManager getSpawnerSellManager() { return plugin.getSpawnerSellManager(); }
+        @Override public github.nighter.smartspawner.spawner.lootgen.SpawnerRangeChecker getRangeChecker() { return plugin.getRangeChecker(); }
+        @Override public SpawnerRemovalService getSpawnerRemovalService() { return plugin.getSpawnerRemovalService(); }
     }
 }

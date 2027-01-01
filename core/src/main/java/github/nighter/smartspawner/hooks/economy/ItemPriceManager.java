@@ -6,7 +6,7 @@ import github.nighter.smartspawner.hooks.economy.shops.ShopIntegrationManager;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.Material;
-import org.bukkit.OfflinePlayer;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
@@ -19,10 +19,22 @@ import java.util.logging.Level;
 
 @RequiredArgsConstructor
 public class ItemPriceManager {
+    /** Every sell setting, prices included, lives in this file since 1.8.0. */
+    private static final String SELL_FILE_NAME = SellIntegrationConfigUpdater.FILE_NAME;
+
+    /** Section holding one price per material name. */
+    private static final String PRICES_SECTION = "custom_prices.prices";
+
     private final SmartSpawner plugin;
     private final Map<String, Double> itemPrices = new ConcurrentHashMap<>();
-    private File priceFile;
-    private FileConfiguration priceConfig;
+    private File sellFile;
+
+    /**
+     * The loaded {@code sell_integration.yml}. Read it rather than {@code plugin.getConfig()} for
+     * anything under this file; {@link CurrencyManager} and {@link ShopIntegrationManager} both do.
+     */
+    @Getter
+    private FileConfiguration sellConfig;
 
     @Getter
     private ShopIntegrationManager shopIntegrationManager;
@@ -32,7 +44,6 @@ public class ItemPriceManager {
     private double defaultPrice;
     private PriceSourceMode priceSourceMode;
     private boolean economyEnabled;
-    private String priceFileName;
     public boolean customPricesEnabled;
     public boolean shopIntegrationEnabled;
 
@@ -48,26 +59,8 @@ public class ItemPriceManager {
             plugin.getDataFolder().mkdirs();
         }
 
-        loadConfiguration(); // Load configuration first to get the file name
-
-        priceFile = new File(plugin.getDataFolder(), priceFileName);
-
-        if (!priceFile.exists()) {
-            // Try to save the resource with the default name first, then rename if needed
-            String defaultFileName = "item_prices.yml";
-            if (!priceFileName.equals(defaultFileName)) {
-                // Save with default name first
-                plugin.saveResource(defaultFileName, false);
-                File defaultFile = new File(plugin.getDataFolder(), defaultFileName);
-                if (defaultFile.exists()) {
-                    defaultFile.renameTo(priceFile);
-                }
-            } else {
-                plugin.saveResource(priceFileName, false);
-            }
-        }
-
-        priceConfig = YamlConfiguration.loadConfiguration(priceFile);
+        // SellIntegrationConfigUpdater has already created and migrated the file by this point.
+        loadConfiguration();
 
         // Only initialize components if economy is enabled
         if (economyEnabled) {
@@ -89,24 +82,24 @@ public class ItemPriceManager {
             // Validate price source mode configuration
             validatePriceSourceMode();
         } else {
-            plugin.getLogger().info("Custom economy is disabled. No sell integration will be available.");
+            plugin.getLogger().info("Sell integration is disabled. No sell integration will be available.");
         }
     }
 
     private void loadConfiguration() {
-        FileConfiguration config = plugin.getConfig();
-
-        this.economyEnabled = config.getBoolean("custom_economy.enabled", true);
-        this.priceFileName = config.getString("custom_economy.price_file_name", "item_prices.yml");
-        if (!this.priceFileName.endsWith(".yml") && !this.priceFileName.endsWith(".yaml")) {
-            this.priceFileName += ".yml";
+        sellFile = new File(plugin.getDataFolder(), SELL_FILE_NAME);
+        if (!sellFile.exists()) {
+            plugin.saveResource(SELL_FILE_NAME, false);
         }
+        sellConfig = YamlConfiguration.loadConfiguration(sellFile);
+        FileConfiguration config = sellConfig;
 
-        this.defaultPrice = config.getDouble("custom_economy.custom_prices.default_price", 1.0);
-        this.customPricesEnabled = config.getBoolean("custom_economy.custom_prices.enabled", true);
-        this.shopIntegrationEnabled = config.getBoolean("custom_economy.shop_integration.enabled", true);
+        this.economyEnabled = config.getBoolean("enabled", true);
+        this.defaultPrice = config.getDouble("custom_prices.default_price", 1.0);
+        this.customPricesEnabled = config.getBoolean("custom_prices.enabled", true);
+        this.shopIntegrationEnabled = config.getBoolean("shop_integration.enabled", true);
 
-        String modeString = config.getString("custom_economy.price_source_mode", "SHOP_PRIORITY");
+        String modeString = config.getString("price_source_mode", "SHOP_PRIORITY");
         try {
             this.priceSourceMode = PriceSourceMode.valueOf(modeString.toUpperCase());
         } catch (IllegalArgumentException e) {
@@ -153,9 +146,12 @@ public class ItemPriceManager {
 
     private void loadPrices() {
         itemPrices.clear();
-        for (String key : priceConfig.getKeys(false)) {
-            double price = priceConfig.getDouble(key, defaultPrice);
-            itemPrices.put(key, price);
+        ConfigurationSection prices = sellConfig.getConfigurationSection(PRICES_SECTION);
+        if (prices == null) {
+            return;
+        }
+        for (String key : prices.getKeys(false)) {
+            itemPrices.put(key, prices.getDouble(key, defaultPrice));
         }
     }
 
@@ -192,7 +188,7 @@ public class ItemPriceManager {
         if (material == null || !economyEnabled || !customPricesEnabled) return;
 
         itemPrices.put(material.name(), price);
-        priceConfig.set(material.name(), price);
+        sellConfig.set(PRICES_SECTION + "." + material.name(), price);
         saveConfig();
     }
 
@@ -201,9 +197,6 @@ public class ItemPriceManager {
 
         // Only reload components if economy is enabled
         if (economyEnabled) {
-            // Update price file path in case it changed
-            priceFile = new File(plugin.getDataFolder(), priceFileName);
-
             // Reload currency manager
             if (currencyManager != null) {
                 currencyManager.reload();
@@ -224,7 +217,6 @@ public class ItemPriceManager {
 
             // Reload custom prices
             if (customPricesEnabled) {
-                priceConfig = YamlConfiguration.loadConfiguration(priceFile);
                 loadPrices();
             } else {
                 itemPrices.clear();
@@ -240,7 +232,7 @@ public class ItemPriceManager {
             }
             shopIntegrationManager = null;
             itemPrices.clear();
-            plugin.getLogger().info("Custom economy disabled - all sell integration cleaned up.");
+            plugin.getLogger().info("Storage selling disabled - all sell integration cleaned up.");
         }
     }
 
@@ -302,7 +294,7 @@ public class ItemPriceManager {
         if (material == null || !economyEnabled || !customPricesEnabled) return;
 
         itemPrices.remove(material.name());
-        priceConfig.set(material.name(), null);
+        sellConfig.set(PRICES_SECTION + "." + material.name(), null);
         saveConfig();
     }
 
@@ -341,75 +333,13 @@ public class ItemPriceManager {
         return sources.toString();
     }
 
-    public void debugPricesForMaterials(Set<Material> materials) {
-        plugin.debug("=== Item Prices Debug Info ===");
-        plugin.debug("Economy Enabled: " + economyEnabled);
-        plugin.debug("Mode: " + priceSourceMode);
-        plugin.debug("Custom Prices Enabled: " + customPricesEnabled);
-        plugin.debug("Shop Integration Enabled: " + shopIntegrationEnabled);
-        plugin.debug("Default Price: " + defaultPrice);
-        plugin.debug("Active Price Sources: " + getActivePriceSource());
-        plugin.debug("Sell Integration Available: " + hasSellIntegration());
-
-        if (!economyEnabled) {
-            plugin.debug("Economy is disabled - skipping detailed price debug");
-            return;
-        }
-
-        plugin.debug("Loaded " + materials.size() + " loot items with prices:");
-        for (Material material : materials) {
-            double finalPrice = getPrice(material);
-            double customPrice = getCustomPrice(material);
-            double shopPrice = getShopPrice(material);
-
-            StringBuilder debug = new StringBuilder();
-            debug.append("  ").append(material.name()).append(": Final=").append(String.format("%.2f", finalPrice));
-
-            debug.append(" [");
-            if (customPricesEnabled) {
-                debug.append("Custom=").append(String.format("%.2f", customPrice));
-            }
-            if (shopIntegrationEnabled) {
-                if (customPricesEnabled) debug.append(", ");
-                debug.append("Shop=").append(String.format("%.2f", shopPrice));
-            }
-            debug.append("]");
-
-            String source = determineActiveSource(customPrice, shopPrice);
-            debug.append(" <- ").append(source);
-
-            plugin.debug(debug.toString());
-        }
-    }
-
-    private String determineActiveSource(double customPrice, double shopPrice) {
-        if (!economyEnabled) return "Disabled";
-
-        return switch (priceSourceMode) {
-            case CUSTOM_ONLY -> "Custom";
-            case SHOP_ONLY -> "Shop";
-            case CUSTOM_PRIORITY -> (customPrice > 0) ? "Custom" : "Shop";
-            case SHOP_PRIORITY -> (shopPrice > 0) ? "Shop" : "Custom";
-            default -> "Default";
-        };
-    }
-
-    public boolean deposit(double amount, OfflinePlayer player) {
-        if (!economyEnabled || currencyManager == null) {
-            plugin.getLogger().warning("Economy is not enabled or currency manager is not initialized.");
-            return false;
-        }
-
-        return currencyManager.deposit(amount, player);
-    }
-
     private void saveConfig() {
         if (!economyEnabled) return;
 
         try {
-            priceConfig.save(priceFile);
+            sellConfig.save(sellFile);
         } catch (IOException e) {
-            plugin.getLogger().log(Level.SEVERE, "Could not save item prices configuration", e);
+            plugin.getLogger().log(Level.SEVERE, "Could not save " + SELL_FILE_NAME, e);
         }
     }
 

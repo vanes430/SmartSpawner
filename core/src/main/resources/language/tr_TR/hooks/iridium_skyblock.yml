@@ -1,0 +1,22 @@
+# SmartSpawner IridiumSkyblock permission names
+# Full guide: https://docs.smartspawner.site/docs/language
+# Only written and read while the IridiumSkyblock hook is active. %permission% is filled in by IridiumSkyblock.
+
+iridium_skyblock:
+  permissions:
+    open_menu:
+      name: '<#5db5f1>Spawner Menü Yetkisi'
+      lore:
+        - '<gray>Ada üyelerinin spawner menüsünü'
+        - '<gray>açabilmesi için gereken izin.'
+        - ''
+        - '<#5db5f1><bold>Yetki'
+        - '%permission%'
+    stack:
+      name: '<#37eb9a>Spawner Menü Yetkisi'
+      lore:
+        - '<gray>Ada üyelerinin spawnerları'
+        - '<gray>stackleyebilmesi için gereken izin.'
+        - ''
+        - '<#37eb9a><bold>Yetki'
+        - '%permission%'

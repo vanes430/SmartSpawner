@@ -6,13 +6,13 @@ import github.nighter.smartspawner.spawner.gui.storage.StoragePageHolder;
 import github.nighter.smartspawner.spawner.gui.storage.filter.FilterConfigHolder;
 import github.nighter.smartspawner.spawner.gui.synchronization.listeners.InventoryEventListener;
 import github.nighter.smartspawner.spawner.gui.synchronization.listeners.PlayerEventListener;
-import github.nighter.smartspawner.spawner.gui.synchronization.managers.SlotCacheManager;
 import github.nighter.smartspawner.spawner.gui.synchronization.managers.UpdateTaskManager;
 import github.nighter.smartspawner.spawner.gui.synchronization.managers.ViewerTrackingManager;
 import github.nighter.smartspawner.spawner.gui.synchronization.services.GuiUpdateService;
 import github.nighter.smartspawner.spawner.gui.synchronization.services.StorageUpdateService;
 import github.nighter.smartspawner.spawner.gui.synchronization.services.TimerUpdateService;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
+import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
@@ -32,7 +32,6 @@ public class SpawnerGuiViewManager {
     
     // Managers
     private final ViewerTrackingManager viewerTrackingManager;
-    private final SlotCacheManager slotCacheManager;
     private final UpdateTaskManager updateTaskManager;
     
     // Services
@@ -49,12 +48,11 @@ public class SpawnerGuiViewManager {
         
         // Initialize managers
         this.viewerTrackingManager = new ViewerTrackingManager();
-        this.slotCacheManager = new SlotCacheManager(plugin);
         this.updateTaskManager = new UpdateTaskManager();
         
         // Initialize services
-        this.timerUpdateService = new TimerUpdateService(plugin, viewerTrackingManager, slotCacheManager);
-        this.guiUpdateService = new GuiUpdateService(plugin, slotCacheManager);
+        this.timerUpdateService = new TimerUpdateService(plugin, viewerTrackingManager);
+        this.guiUpdateService = new GuiUpdateService(plugin);
         this.storageUpdateService = new StorageUpdateService(plugin);
         
         // Initialize listeners
@@ -120,14 +118,14 @@ public class SpawnerGuiViewManager {
     /**
      * Calculates the timer display value for a spawner.
      */
-    public String calculateTimerDisplay(SpawnerData spawner) {
+    public Component calculateTimerDisplay(SpawnerData spawner) {
         return timerUpdateService.calculateTimerDisplay(spawner, null);
     }
 
     /**
      * Calculates the timer display string for a spawner with player context.
      */
-    public String calculateTimerDisplay(SpawnerData spawner, Player player) {
+    public Component calculateTimerDisplay(SpawnerData spawner, Player player) {
         return timerUpdateService.calculateTimerDisplay(spawner, player);
     }
 
@@ -136,14 +134,6 @@ public class SpawnerGuiViewManager {
      */
     public void recheckTimerPlaceholders() {
         timerUpdateService.recheckTimerPlaceholders();
-    }
-
-    /**
-     * Clears all cached slot positions and re-initializes them.
-     * Called when GUI layout configuration is reloaded.
-     */
-    public void clearSlotCache() {
-        slotCacheManager.clearAndReinitialize();
     }
 
     /**
@@ -196,15 +186,6 @@ public class SpawnerGuiViewManager {
         // Invalidate caches
         if (plugin.getSpawnerMenuUI() != null) {
             plugin.getSpawnerMenuUI().invalidateSpawnerCache(spawner.getSpawnerId());
-        }
-
-        if (plugin.getSpawnerMenuFormUI() != null) {
-            plugin.getSpawnerMenuFormUI().invalidateSpawnerCache(spawner.getSpawnerId());
-        }
-
-        int viewerCount = viewers.size();
-        if (viewerCount > 10) {
-            plugin.debug(viewerCount + " spawner menu viewers to update for " + spawner.getSpawnerId() + " (batch update)");
         }
 
         // Schedule updates for all viewers
@@ -267,7 +248,11 @@ public class SpawnerGuiViewManager {
         if (!viewers.isEmpty()) {
             for (Player viewer : viewers) {
                 if (viewer != null && viewer.isOnline()) {
-                    viewer.closeInventory();
+                    Scheduler.runEntityTask(viewer, () -> {
+                        if (viewer.isOnline()) {
+                            viewer.closeInventory();
+                        }
+                    });
                 }
             }
         }
@@ -279,19 +264,20 @@ public class SpawnerGuiViewManager {
             for (UUID viewerId : filterViewersCopy) {
                 Player viewer = Bukkit.getPlayer(viewerId);
                 if (viewer != null && viewer.isOnline()) {
-                    Inventory openInventory = viewer.getOpenInventory().getTopInventory();
-                    if (openInventory != null && openInventory.getHolder(false) instanceof FilterConfigHolder filterHolder) {
-                        if (filterHolder.getSpawnerData().getSpawnerId().equals(spawnerId)) {
-                            viewer.closeInventory();
+                    Scheduler.runEntityTask(viewer, () -> {
+                        if (!viewer.isOnline()) {
+                            return;
                         }
-                    }
+
+                        Inventory openInventory = viewer.getOpenInventory().getTopInventory();
+                        if (openInventory != null && openInventory.getHolder(false) instanceof FilterConfigHolder filterHolder) {
+                            if (filterHolder.getSpawnerData().getSpawnerId().equals(spawnerId)) {
+                                viewer.closeInventory();
+                            }
+                        }
+                    });
                 }
             }
-        }
-
-        // Check for stacker viewers if that functionality exists
-        if (plugin.getSpawnerStackerHandler() != null) {
-            plugin.getSpawnerStackerHandler().closeAllViewersInventory(spawnerId);
         }
     }
 

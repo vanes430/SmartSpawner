@@ -2,22 +2,24 @@ package github.nighter.smartspawner.commands.hologram;
 
 import github.nighter.smartspawner.Scheduler;
 import github.nighter.smartspawner.SmartSpawner;
-import github.nighter.smartspawner.language.ColorUtil;
 import github.nighter.smartspawner.language.LanguageManager;
+import github.nighter.smartspawner.language.format.TextFormatter;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.TextReplacementConfig;
 
+import org.bukkit.Color;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.entity.Display;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.TextDisplay;
 import org.bukkit.util.Transformation;
 import org.joml.AxisAngle4f;
 import org.joml.Vector3f;
 
-import java.awt.*;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 public class SpawnerHologram {
     private final SmartSpawner plugin;
@@ -26,8 +28,10 @@ public class SpawnerHologram {
     private final Location spawnerLocation;
     private int stackSize;
     private EntityType entityType;
-    private int currentExp;
-    private int maxExp;
+    private Material spawnedItemMaterial;
+    private String displayName;
+    private long currentExp;
+    private long maxExp;
     private int currentItems;
     private int maxSlots;
     private static final String HOLOGRAM_IDENTIFIER = "SmartSpawner-Holo";
@@ -36,6 +40,13 @@ public class SpawnerHologram {
     private static final Vector3f SCALE = new Vector3f(1.0f, 1.0f, 1.0f);
     private static final Vector3f TRANSLATION = new Vector3f(0.0f, 0.0f, 0.0f);
     private static final AxisAngle4f ROTATION = new AxisAngle4f(0, 0, 0, 0);
+
+    // Cached color-translated template (static part; recomputed after reload)
+    private Component cachedProcessedTemplate = null;
+
+    // Cached small caps of the display name (recomputed only when the name changes)
+    private String cachedEntityName = null;
+    private String cachedEntitySmallCaps = null;
 
     public SpawnerHologram(Location location) {
         this.plugin = SmartSpawner.getInstance();
@@ -84,6 +95,11 @@ public class SpawnerHologram {
                     td.setDefaultBackground(false);
                     td.setTransformation(new Transformation(TRANSLATION, ROTATION, SCALE, ROTATION));
                     td.setSeeThrough(plugin.getConfig().getBoolean("hologram.see_through", false));
+                    // Set background transparency based on config
+                    boolean transparentBg = plugin.getConfig().getBoolean("hologram.transparent_background", false);
+                    if (transparentBg) {
+                        td.setBackgroundColor(Color.fromARGB(0, 0, 0, 0));
+                    }
                     // Add custom name for identification
                     td.setCustomName(uniqueIdentifier);
                     td.setCustomNameVisible(false);
@@ -100,80 +116,133 @@ public class SpawnerHologram {
         });
     }
 
+    // -------------------------------------------------------------------------
+    // Template & text helpers
+    // -------------------------------------------------------------------------
+
+    /** The placeholders a hologram line can use, in the order {@link #computeText()} fills them. */
+    private static final String[] PLACEHOLDERS = {
+            "entity", "entity_small", "stack_size", "current_exp", "max_exp", "used_slots", "max_slots",
+            "percent_storage_decimal", "percent_storage_rounded", "percent_exp_decimal", "percent_exp_rounded"
+    };
+    /** A placeholder's slot in the parsed template: private-use characters around its index. */
+    private static final Pattern SLOT = Pattern.compile("\uE000(\\d+)\uE001");
+
+    /**
+     * Returns the hologram template, parsed once with every placeholder left as a slot. Updates then
+     * only drop values into the slots, as plain text, instead of parsing MiniMessage again. Cached
+     * until {@link #invalidateTemplateCache()} is called.
+     */
+    private Component getProcessedTemplate() {
+        if (cachedProcessedTemplate == null) {
+            String template = languageManager.getHologramText().replace("{ᴇɴᴛɪᴛʏ}", "{entity_small}");
+            for (int i = 0; i < PLACEHOLDERS.length; i++) {
+                template = template.replace("{" + PLACEHOLDERS[i] + "}", "\uE000" + i + "\uE001");
+            }
+            cachedProcessedTemplate = TextFormatter.parse(template, Map.of());
+        }
+        return cachedProcessedTemplate;
+    }
+
+    /** Call this after a language/config reload so the next update re-fetches the template. */
+    public void invalidateTemplateCache() {
+        cachedProcessedTemplate = null;
+    }
+
+    /** Builds the final display text from cached data. Must be called on the owning region thread. */
+    private Component computeText() {
+        // Refresh the small caps name only when the display name changes
+        if (cachedEntityName == null || !cachedEntityName.equals(displayName)) {
+            cachedEntityName = displayName != null ? displayName : languageManager.getFormattedMobName(entityType);
+            cachedEntitySmallCaps = languageManager.getSmallCaps(cachedEntityName);
+        }
+
+        double pctStorage = maxSlots > 0 ? (double) currentItems / maxSlots * 100 : 0;
+        double pctExp = maxExp > 0 ? (double) currentExp / maxExp * 100 : 0;
+
+        String[] values = {
+                cachedEntityName,
+                cachedEntitySmallCaps,
+                String.valueOf(stackSize),
+                languageManager.formatNumber(currentExp),
+                languageManager.formatNumber(maxExp),
+                languageManager.formatNumber(currentItems),
+                languageManager.formatNumber(maxSlots),
+                formatOneDecimal(pctStorage),
+                String.valueOf((int) Math.round(pctStorage)),
+                formatOneDecimal(pctExp),
+                String.valueOf((int) Math.round(pctExp))
+        };
+        // A mob name may carry legacy colours; legacyValue keeps those and never parses anything else.
+        return getProcessedTemplate().replaceText(TextReplacementConfig.builder()
+                .match(SLOT)
+                .replacement((match, builder) -> TextFormatter.legacyValue(values[Integer.parseInt(match.group(1))]))
+                .build());
+    }
+
+    /** Faster substitute for {@code String.format("%.1f", value)}. */
+    private static String formatOneDecimal(double value) {
+        long scaled = Math.round(value * 10);
+        return (scaled / 10) + "." + (scaled % 10);
+    }
+
+    // -------------------------------------------------------------------------
+    // Public update API
+    // -------------------------------------------------------------------------
+
     public void updateText() {
         TextDisplay display = textDisplay.get();
         if (display == null || entityType == null) return;
 
-        // Don't check isValid() here as it needs to be on the entity thread
+        // Compute the text on the calling (region) thread – avoids doing string work
+        // inside the entity-thread lambda and keeps the lambda allocation tiny.
+        final Component finalText = computeText();
 
-        // Prepare the text content outside of the entity thread
-        String entityTypeName = languageManager.getFormattedMobName(entityType);
-
-        // Create replacements map
-        Map<String, String> replacements = new HashMap<>();
-        replacements.put("entity", entityTypeName);
-        replacements.put("ᴇɴᴛɪᴛʏ", languageManager.getSmallCaps(entityTypeName));
-        replacements.put("stack_size", String.valueOf(stackSize));
-        replacements.put("current_exp", languageManager.formatNumber(currentExp));
-        replacements.put("max_exp", languageManager.formatNumber(maxExp));
-        replacements.put("used_slots", languageManager.formatNumber(currentItems));
-        replacements.put("max_slots", languageManager.formatNumber(maxSlots));
-        
-        // Calculate and add percentage placeholders
-        double percentStorageDecimal = maxSlots > 0 ? ((double) currentItems / maxSlots) * 100 : 0;
-        String formattedPercentStorage = String.format("%.1f", percentStorageDecimal);
-        int percentStorageRounded = (int) Math.round(percentStorageDecimal);
-        replacements.put("percent_storage_decimal", formattedPercentStorage);
-        replacements.put("percent_storage_rounded", String.valueOf(percentStorageRounded));
-        
-        double percentExpDecimal = maxExp > 0 ? ((double) currentExp / maxExp) * 100 : 0;
-        String formattedPercentExp = String.format("%.1f", percentExpDecimal);
-        int percentExpRounded = (int) Math.round(percentExpDecimal);
-        replacements.put("percent_exp_decimal", formattedPercentExp);
-        replacements.put("percent_exp_rounded", String.valueOf(percentExpRounded));
-
-        String hologramText = languageManager.getHologramText();
-
-        // Apply replacements
-        for (Map.Entry<String, String> entry : replacements.entrySet()) {
-            hologramText = hologramText.replace("{" + entry.getKey() + "}", entry.getValue());
-        }
-
-        // Apply color codes
-        final String finalText = ColorUtil.translateHexColorCodes(hologramText);
-
-        // Schedule the entity update on the entity's thread
         Scheduler.runEntityTask(display, () -> {
             if (display.isValid()) {
-                display.setText(finalText);
+                display.text(finalText);
             }
         });
     }
 
-    public void updateData(int stackSize, EntityType entityType, int currentExp, int maxExp, int currentItems, int maxSlots) {
-        // Update data values
+    public void updateData(int stackSize, EntityType entityType, Material spawnedItemMaterial, String displayName,
+                           long currentExp, long maxExp, int currentItems, int maxSlots) {
+        TextDisplay display = textDisplay.get();
+
+        // Skip entirely when nothing has changed and the hologram already exists.
+        if (display != null
+                && this.stackSize == stackSize
+                && this.entityType == entityType
+                && this.spawnedItemMaterial == spawnedItemMaterial
+                && java.util.Objects.equals(this.displayName, displayName)
+                && this.currentExp == currentExp
+                && this.maxExp == maxExp
+                && this.currentItems == currentItems
+                && this.maxSlots == maxSlots) {
+            return;
+        }
+
         this.stackSize = stackSize;
         this.entityType = entityType;
+        this.spawnedItemMaterial = spawnedItemMaterial;
+        this.displayName = displayName;
         this.currentExp = currentExp;
         this.maxExp = maxExp;
         this.currentItems = currentItems;
         this.maxSlots = maxSlots;
 
-        // First, ensure we have a valid hologram
-        TextDisplay display = textDisplay.get();
         if (display == null) {
-            // If hologram doesn't exist, recreate it
             createHologram();
         } else {
-            // Check validity on the entity thread to avoid race conditions
+            // Pre-compute text here (region thread) so the entity-thread lambda
+            // only needs to call display.setText() – no extra task dispatch.
+            final Component finalText = computeText();
             Scheduler.runEntityTask(display, () -> {
                 if (!display.isValid()) {
-                    // If invalid, recreate the hologram
                     textDisplay.set(null);
                     createHologram();
                 } else {
-                    // Update the text display
-                    updateText();
+                    display.text(finalText);
                 }
             });
         }

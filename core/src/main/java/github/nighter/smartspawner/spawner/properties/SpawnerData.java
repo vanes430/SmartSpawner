@@ -1,7 +1,12 @@
 package github.nighter.smartspawner.spawner.properties;
 
+import com.google.common.util.concurrent.AtomicDouble;
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.commands.hologram.SpawnerHologram;
+import github.nighter.smartspawner.spawner.config.ItemSpawnerSettingsConfig.ItemDefinition;
+import github.nighter.smartspawner.spawner.config.SpawnerHead;
+import github.nighter.smartspawner.spawner.config.SpawnerNameNotices;
+import github.nighter.smartspawner.spawner.config.SpawnerSettingsConfig.MobDefinition;
 import github.nighter.smartspawner.spawner.lootgen.loot.EntityLootConfig;
 import github.nighter.smartspawner.spawner.lootgen.loot.LootItem;
 import github.nighter.smartspawner.spawner.sell.SellResult;
@@ -11,8 +16,10 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
@@ -25,20 +32,26 @@ public class SpawnerData {
     private String spawnerId;
     @Getter
     private final Location spawnerLocation;
-    
+
     // Fine-grained locks for different operations (Lock Striping Pattern)
     @Getter
     private final ReentrantLock inventoryLock = new ReentrantLock();  // For storage operations
     @Getter
     private final ReentrantLock lootGenerationLock = new ReentrantLock();  // For loot spawning
     @Getter
-    private final ReentrantLock sellLock = new ReentrantLock();  // For selling operations
-    @Getter
     private final ReentrantLock dataLock = new ReentrantLock();  // For metadata changes (exp, stack size, etc.)
 
+    // Atomic sell state – single CAS guard that replaces the old sellLock + double-lock pattern.
+    // All operations that touch virtual inventory must check isSelling() before proceeding.
+    private final AtomicBoolean selling = new AtomicBoolean(false);
+
+    // Dirty flag for storage GUI – set when items are moved/dropped inside the storage GUI,
+    // cleared (and spawner queued for save) when the GUI is closed or main menu is returned to.
+    private final AtomicBoolean storageDirty = new AtomicBoolean(false);
+
     // Base values from config (immutable after load)
-    @Getter @Setter
-    private int baseMaxStoredExp;
+    @Getter
+    private long baseMaxStoredExp;
     @Getter @Setter
     private int baseMaxStoragePages;
     @Getter @Setter
@@ -47,7 +60,7 @@ public class SpawnerData {
     private int baseMaxMobs;
 
     @Getter
-    private Integer spawnerExp;
+    private long spawnerExp;
     @Getter @Setter
     private Boolean spawnerActive;
     @Getter @Setter
@@ -60,12 +73,24 @@ public class SpawnerData {
     private Long lastSpawnTime;
     @Getter
     private long spawnDelay;
+    // True once /ss set delay or the API gave this spawner its own delay. Otherwise the delay
+    // follows spawner_properties.default.delay on every load and reload.
+    @Getter
+    private boolean customSpawnDelay;
 
     @Getter
     private EntityType entityType;
     @Getter @Setter
+    private String configName;
+    @Getter @Setter
     private EntityLootConfig lootConfig;
-    
+    // The settings entry in use: its own, or its mob's or item's base spawner when its own is gone.
+    // Refreshed on load and on every config reload.
+    @Getter
+    private MobDefinition mobDefinition;
+    @Getter
+    private ItemDefinition itemDefinition;
+
     // Item spawner support - stores the material being spawned for item spawners
     @Getter @Setter
     private Material spawnedItemMaterial;
@@ -73,10 +98,10 @@ public class SpawnerData {
     // Calculated values based on stackSize
     @Getter
     private int maxStoragePages;
-    @Getter @Setter
+    @Getter
     private int maxSpawnerLootSlots;
     @Getter @Setter
-    private int maxStoredExp;
+    private long maxStoredExp;
     @Getter @Setter
     private int minMobs;
     @Getter @Setter
@@ -87,12 +112,11 @@ public class SpawnerData {
     @Getter @Setter
     private int maxStackSize;
 
-    @Getter @Setter
+    @Getter
     private VirtualInventory virtualInventory;
     @Getter
     private final Set<Material> filteredItems = new HashSet<>();
 
-    private final AtomicBoolean interacted = new AtomicBoolean(false);
     @Getter @Setter
     private String lastInteractedPlayer;
 
@@ -102,8 +126,7 @@ public class SpawnerData {
     private boolean lastSellProcessed;
 
     // Accumulated sell value for optimization
-    @Getter
-    private volatile double accumulatedSellValue;
+    private AtomicDouble accumulatedSellValue;
 
     @Getter
     private volatile boolean sellValueDirty;
@@ -115,21 +138,27 @@ public class SpawnerData {
     // Sort preference for spawner storage
     @Getter @Setter
     private Material preferredSortItem;
-    
+
     // CRITICAL: Pre-generated loot storage for better UX - access must be synchronized via lootGenerationLock
-    private volatile List<ItemStack> preGeneratedItems;
-    private volatile int preGeneratedExperience;
+    private volatile Map<ItemSignature, Long> preGeneratedItems;
+    private volatile long preGeneratedExperience;
     private volatile boolean isPreGenerating;
 
     // Cache for no-loot detection to avoid repeated expensive checks
     private volatile Boolean cachedHasNoLoot = null;
 
     public SpawnerData(String id, Location location, EntityType type, SmartSpawner plugin) {
+        this(id, location, type, defaultMobName(plugin, type), plugin);
+    }
+
+    public SpawnerData(String id, Location location, EntityType type, String configName, SmartSpawner plugin) {
         super();
         this.plugin = plugin;
         this.spawnerId = id;
         this.spawnerLocation = location;
         this.entityType = type;
+        this.configName = configName == null || configName.isBlank()
+                ? defaultMobName(plugin, type) : configName;
         this.spawnedItemMaterial = null;
 
         initializeDefaults();
@@ -140,12 +169,18 @@ public class SpawnerData {
 
     // Constructor for item spawners
     public SpawnerData(String id, Location location, Material itemMaterial, SmartSpawner plugin) {
+        this(id, location, itemMaterial, defaultItemName(plugin, itemMaterial), plugin);
+    }
+
+    public SpawnerData(String id, Location location, Material itemMaterial, String configName, SmartSpawner plugin) {
         super();
         this.plugin = plugin;
         this.spawnerId = id;
         this.spawnerLocation = location;
         this.entityType = EntityType.ITEM;
         this.spawnedItemMaterial = itemMaterial;
+        this.configName = configName == null || configName.isBlank()
+                ? defaultItemName(plugin, itemMaterial) : configName;
 
         initializeDefaults();
         loadConfigurationValues();
@@ -161,33 +196,94 @@ public class SpawnerData {
         this.stackSize = 1;
         this.lastSpawnTime = System.currentTimeMillis();
         this.preferredSortItem = null; // Initialize sort preference as null
-        this.accumulatedSellValue = 0.0;
+        this.accumulatedSellValue = new AtomicDouble(0);
         this.sellValueDirty = true;
     }
 
     public void loadConfigurationValues() {
-        this.baseMaxStoredExp = plugin.getConfig().getInt("spawner_properties.default.max_stored_exp", 1000);
+        this.baseMaxStoredExp = plugin.getConfig().getLong("spawner_properties.default.max_stored_exp", 1000L);
         this.baseMaxStoragePages = plugin.getConfig().getInt("spawner_properties.default.max_storage_pages", 1);
         this.baseMinMobs = plugin.getConfig().getInt("spawner_properties.default.min_mobs", 1);
         this.baseMaxMobs = plugin.getConfig().getInt("spawner_properties.default.max_mobs", 4);
         this.maxStackSize = plugin.getConfig().getInt("spawner_properties.default.max_stack_size", 1000);
-        this.spawnDelay = plugin.getTimeFromConfig("spawner_properties.default.delay", "25s");
-        this.cachedSpawnDelay = (this.spawnDelay + 20L) * 50L; // Add 1 second buffer for GUI display and convert tick to ms
-        this.spawnerRange = plugin.getConfig().getInt("spawner_properties.default.range", 16);
-        
-        // Load loot config based on spawner type
-        if (isItemSpawner() && spawnedItemMaterial != null) {
-            this.lootConfig = plugin.getItemSpawnerSettingsConfig().getLootConfig(spawnedItemMaterial);
-        } else {
-            this.lootConfig = plugin.getSpawnerSettingsConfig().getLootConfig(entityType);
+        if (!customSpawnDelay) {
+            applySpawnDelay(configSpawnDelay());
         }
+        this.spawnerRange = plugin.getConfig().getInt("spawner_properties.default.range", 16);
+
+        refreshDefinition();
+    }
+
+    /**
+     * Points this spawner at its entry in the settings file and loads that entry's loot.
+     *
+     * <p>A stored name that is an alias or a 1.8 {@code <mob>_spawner} name is rewritten to the
+     * entry's current name and saved, once. A name with no entry at all is kept as it is, so the
+     * spawner comes back if the entry is restored, and meanwhile uses the base spawner of its mob.</p>
+     */
+    private void refreshDefinition() {
+        String resolved;
+        if (isItemSpawner()) {
+            var settings = plugin.getItemSpawnerSettingsConfig();
+            var own = settings.resolve(configName);
+            if (own != null && own.material() != spawnedItemMaterial) own = null;
+            this.itemDefinition = own != null ? own : settings.getBaseDefinition(spawnedItemMaterial);
+            this.mobDefinition = null;
+            resolved = own != null ? own.name() : null;
+            this.lootConfig = itemDefinition != null ? itemDefinition.lootConfig() : null;
+        } else {
+            var settings = plugin.getSpawnerSettingsConfig();
+            var own = settings.resolve(configName);
+            if (own != null && own.entityType() != entityType) own = null;
+            this.mobDefinition = own != null ? own : settings.getBaseDefinition(entityType);
+            this.itemDefinition = null;
+            resolved = own != null ? own.name() : null;
+            this.lootConfig = mobDefinition != null ? mobDefinition.lootConfig() : null;
+        }
+
+        if (resolved == null) {
+            SpawnerNameNotices.missing(plugin, configName, isItemSpawner());
+        } else if (!resolved.equals(configName)) {
+            this.configName = resolved;
+            if (plugin.getSpawnerManager() != null) {
+                plugin.getSpawnerManager().markSpawnerModified(spawnerId);
+            }
+        }
+    }
+
+    /** What players see as this spawner's name: its {@code display_name}, else the mob or item name. */
+    public String getDisplayName() {
+        if (isItemSpawner()) {
+            return itemDefinition != null && itemDefinition.displayName() != null ? itemDefinition.displayName()
+                    : plugin.getLanguageManager().getVanillaItemName(spawnedItemMaterial);
+        }
+        return mobDefinition != null && mobDefinition.displayName() != null ? mobDefinition.displayName()
+                : plugin.getLanguageManager().getFormattedMobName(entityType);
+    }
+
+    /** The menu icon configured for this spawner, inherited from its base spawner when it has none. */
+    public SpawnerHead getHead() {
+        if (isItemSpawner()) {
+            return itemDefinition != null ? itemDefinition.head()
+                    : plugin.getItemSpawnerSettingsConfig().getBaseHead(spawnedItemMaterial);
+        }
+        return mobDefinition != null && mobDefinition.head() != null ? mobDefinition.head()
+                : plugin.getSpawnerSettingsConfig().getBaseHead(entityType);
+    }
+
+    private static String defaultMobName(SmartSpawner plugin, EntityType type) {
+        var definition = plugin.getSpawnerSettingsConfig().getBaseDefinition(type);
+        return definition != null ? definition.name() : type.name().toLowerCase(Locale.ROOT);
+    }
+
+    private static String defaultItemName(SmartSpawner plugin, Material material) {
+        var definition = plugin.getItemSpawnerSettingsConfig().getBaseDefinition(material);
+        return definition != null ? definition.name() : material.name().toLowerCase(Locale.ROOT);
     }
 
     public void recalculateAfterConfigReload() {
         calculateStackBasedValues();
-        if (virtualInventory != null && virtualInventory.getMaxSlots() != maxSpawnerLootSlots) {
-            recreateVirtualInventory();
-        }
+
         // Mark sell value as dirty after config reload since prices may have changed
         this.sellValueDirty = true;
         updateHologramData();
@@ -195,9 +291,6 @@ public class SpawnerData {
         // Invalidate GUI cache after config reload
         if (plugin.getSpawnerMenuUI() != null) {
             plugin.getSpawnerMenuUI().invalidateSpawnerCache(this.spawnerId);
-        }
-        if (plugin.getSpawnerMenuFormUI() != null) {
-            plugin.getSpawnerMenuFormUI().invalidateSpawnerCache(this.spawnerId);
         }
     }
 
@@ -207,42 +300,61 @@ public class SpawnerData {
      */
     public void recalculateAfterAPIModification() {
         calculateStackBasedValues();
-        if (virtualInventory != null && virtualInventory.getMaxSlots() != maxSpawnerLootSlots) {
-            recreateVirtualInventory();
-        }
+
         updateHologramData();
 
         // Invalidate GUI cache after API modifications
         if (plugin.getSpawnerMenuUI() != null) {
             plugin.getSpawnerMenuUI().invalidateSpawnerCache(this.spawnerId);
         }
-        if (plugin.getSpawnerMenuFormUI() != null) {
-            plugin.getSpawnerMenuFormUI().invalidateSpawnerCache(this.spawnerId);
-        }
     }
 
     private void calculateStackBasedValues() {
-        this.maxStoredExp = baseMaxStoredExp * stackSize;
-        this.maxStoragePages = baseMaxStoragePages * stackSize;
-        this.maxSpawnerLootSlots = maxStoragePages * 45;
-        this.minMobs = baseMinMobs * stackSize;
-        this.maxMobs = baseMaxMobs * stackSize;
-        this.spawnerExp = Math.min(this.spawnerExp, this.maxStoredExp);
+        this.maxStoredExp = clampToLong(baseMaxStoredExp * stackSize, 0L, Long.MAX_VALUE);
+        this.maxStoragePages = clampToInt((long) baseMaxStoragePages * stackSize, 0, Integer.MAX_VALUE);
+        setMaxSpawnerLootSlots(clampToInt((long) maxStoragePages * 45L, 0, Integer.MAX_VALUE));
+        this.minMobs = clampToInt((long) baseMinMobs * stackSize, 0, Integer.MAX_VALUE);
+        this.maxMobs = clampToInt((long) baseMaxMobs * stackSize, 0, Integer.MAX_VALUE);
+        this.spawnerExp = clampToLong(this.spawnerExp, 0L, this.maxStoredExp);
     }
 
-    public void setSpawnDelay(long baseSpawnerDelay) {
-        this.spawnDelay = baseSpawnerDelay > 0 ? baseSpawnerDelay : 500;
-        if (baseSpawnerDelay <= 0) {
-            plugin.getLogger().warning("Invalid spawner delay value. Setting to default: 500 ticks (25s)");
+    public void setMaxSpawnerLootSlots(int maxSpawnerLootSlots) {
+        this.maxSpawnerLootSlots = Math.max(0, maxSpawnerLootSlots);
+        if (virtualInventory != null) {
+            virtualInventory.setMaxSlots(this.maxSpawnerLootSlots);
         }
     }
-    public void setSpawnDelayFromConfig() {
-        long delay = plugin.getTimeFromConfig("spawner_properties.default.delay", "25s");
-        if (delay <= 0) {
-            plugin.getLogger().warning("Invalid spawner delay value in config. Setting to default: 500 ticks (25s)");
-            delay = 500L;
+
+    public void setVirtualInventory(VirtualInventory virtualInventory) {
+        this.virtualInventory = virtualInventory;
+        if (this.virtualInventory != null) {
+            this.virtualInventory.setMaxSlots(this.maxSpawnerLootSlots);
         }
-        setSpawnDelay(delay);
+    }
+
+    /** Gives this spawner its own delay, kept across reloads and restarts instead of the config default. */
+    public void setSpawnDelay(long baseSpawnerDelay) {
+        this.customSpawnDelay = true;
+        applySpawnDelay(baseSpawnerDelay);
+    }
+
+    /** Drops any delay of its own, so the spawner follows the config default again. */
+    public void setSpawnDelayFromConfig() {
+        this.customSpawnDelay = false;
+        applySpawnDelay(configSpawnDelay());
+    }
+
+    private long configSpawnDelay() {
+        return plugin.getTimeFromConfig("spawner_properties.default.delay", "25s");
+    }
+
+    private void applySpawnDelay(long ticks) {
+        this.spawnDelay = ticks > 0 ? ticks : 500;
+        long ticksWithBuffer = this.spawnDelay > Long.MAX_VALUE - 20L ? Long.MAX_VALUE : this.spawnDelay + 20L;
+        this.cachedSpawnDelay = ticksWithBuffer > Long.MAX_VALUE / 50L ? Long.MAX_VALUE : ticksWithBuffer * 50L;
+        if (ticks <= 0) {
+            plugin.getLogger().warning("Invalid spawner delay value. Setting to default: 500 ticks (25s)");
+        }
     }
 
     private void initializeComponents() {
@@ -303,17 +415,16 @@ public class SpawnerData {
             return;
         }
 
-        if (newStackSize > this.maxStackSize) {
-            this.stackSize = this.maxStackSize;
-            plugin.getLogger().warning("Stack size exceeds maximum. Setting to " + this.stackSize);
+        // Only prevent INCREASING beyond maxStackSize.
+        // If the config limit was lowered after a spawner accumulated a higher stack,
+        // we must still allow the count to decrease (e.g. on break) to avoid data loss.
+        if (newStackSize > this.maxStackSize && newStackSize > this.stackSize) {
+            plugin.getLogger().warning("Stack size " + newStackSize + " exceeds maximum " + this.maxStackSize + ". Ignoring.");
             return;
         }
 
         this.stackSize = newStackSize;
         calculateStackBasedValues();
-
-        // Resize the existing virtual inventory instead of creating a new one
-        virtualInventory.resize(this.maxSpawnerLootSlots);
 
         // Reset lastSpawnTime to prevent exploit where players break spawners to trigger immediate loot
         this.lastSpawnTime = System.currentTimeMillis();
@@ -323,43 +434,50 @@ public class SpawnerData {
         if (plugin.getSpawnerMenuUI() != null) {
             plugin.getSpawnerMenuUI().invalidateSpawnerCache(this.spawnerId);
         }
-        if (plugin.getSpawnerMenuFormUI() != null) {
-            plugin.getSpawnerMenuFormUI().invalidateSpawnerCache(this.spawnerId);
-        }
-
-        // Restart hopper task if hopper integration is enabled
-        // This ensures hopper continues to work after stack size changes
-        // Skip during batch loading to avoid performance bottleneck
-        if (restartHopper && plugin.getHopperHandler() != null) {
-            plugin.getHopperHandler().restartHopperForSpawner(this.spawnerLocation);
-        }
     }
 
-    private void recreateVirtualInventory() {
-        if (virtualInventory == null) return;
-        virtualInventory.resize(maxSpawnerLootSlots);
-    }
-
-    public void setSpawnerExp(int exp) {
-        this.spawnerExp = Math.min(Math.max(0, exp), maxStoredExp);
+    public void setSpawnerExp(long exp) {
+        this.spawnerExp = Math.clamp(exp, 0L, maxStoredExp);
         updateHologramData();
 
         // Invalidate GUI cache when experience changes
         if (plugin.getSpawnerMenuUI() != null) {
             plugin.getSpawnerMenuUI().invalidateSpawnerCache(this.spawnerId);
         }
-        if (plugin.getSpawnerMenuFormUI() != null) {
-            plugin.getSpawnerMenuFormUI().invalidateSpawnerCache(this.spawnerId);
-        }
     }
 
-    public void setSpawnerExpData(int exp) {
-        this.spawnerExp = exp;
+    public void setSpawnerExpData(long exp) {
+        this.spawnerExp = Math.max(0L, exp);
+    }
+
+    public void setBaseMaxStoredExp(long baseMaxStoredExp) {
+        this.baseMaxStoredExp = Math.max(0L, baseMaxStoredExp);
+    }
+
+    private int clampToInt(long value, int min, int max) {
+        if (value < min) {
+            return min;
+        }
+        if (value > max) {
+            return max;
+        }
+        return (int) value;
+    }
+
+    // TODO: this does NOT work :cryo:
+    private long clampToLong(long value, long min, long max) {
+        if (value < min) {
+            return min;
+        }
+        if (value > max) {
+            return max;
+        }
+        return value;
     }
 
     public void updateHologramData() {
         if (hologram != null) {
-            hologram.updateData(stackSize, entityType, spawnerExp, maxStoredExp,
+            hologram.updateData(stackSize, entityType, spawnedItemMaterial, getDisplayName(), spawnerExp, maxStoredExp,
                     virtualInventory.getUsedSlots(), maxSpawnerLootSlots);
         }
     }
@@ -403,7 +521,8 @@ public class SpawnerData {
 
     public void setEntityType(EntityType newType) {
         this.entityType = newType;
-        this.lootConfig = plugin.getSpawnerSettingsConfig().getLootConfig(newType);
+        this.configName = defaultMobName(plugin, newType);
+        refreshDefinition();
         // Mark sell value as dirty since entity type and prices changed
         this.sellValueDirty = true;
         updateHologramData();
@@ -429,8 +548,7 @@ public class SpawnerData {
     }
 
     private boolean isLootItemValid(LootItem item) {
-        ItemStack example = item.createItemStack(new Random());
-        return example != null && !filteredItems.contains(example.getType());
+        return item.isAvailable() && !filteredItems.contains(item.material());
     }
 
     public int getEntityExperienceValue() {
@@ -458,12 +576,7 @@ public class SpawnerData {
     }
 
     public void setLootConfig() {
-        // Load loot config based on spawner type
-        if (isItemSpawner() && spawnedItemMaterial != null) {
-            this.lootConfig = plugin.getItemSpawnerSettingsConfig().getLootConfig(spawnedItemMaterial);
-        } else {
-            this.lootConfig = plugin.getSpawnerSettingsConfig().getLootConfig(entityType);
-        }
+        refreshDefinition();
         // Mark sell value as dirty since prices may have changed
         this.sellValueDirty = true;
         // Invalidate no-loot cache since config changed
@@ -477,23 +590,44 @@ public class SpawnerData {
 
     public void markLastSellAsProcessed() {
         this.lastSellProcessed = true;
+        this.lastSellResult = null;
     }
 
-    public boolean isInteracted() {
-        return interacted.get();
+    /** @return true if this spawner is currently executing a sell operation */
+    public boolean isSelling() {
+        return selling.get();
     }
 
-    public void markInteracted() {
-        interacted.compareAndSet(false, true);
+    /**
+     * Atomically transitions the spawner into selling state.
+     * @return true if the transition succeeded (caller owns the sell), false if already selling
+     */
+    public boolean startSelling() {
+        return selling.compareAndSet(false, true);
     }
 
-    public void clearInteracted() {
-        interacted.compareAndSet(true, false);
+    /** Releases the selling state so other operations may proceed. */
+    public void stopSelling() {
+        selling.set(false);
+    }
+
+    /** @return true if the storage GUI content was modified since last save. */
+    public boolean isStorageDirty() {
+        return storageDirty.get();
+    }
+
+    /** Marks that the storage GUI content has been modified and needs to be saved. */
+    public void markStorageDirty() {
+        storageDirty.set(true);
+    }
+
+    /** Clears the storage dirty flag after the spawner has been queued for saving. */
+    public void clearStorageDirty() {
+        storageDirty.set(false);
     }
 
     public void updateLastInteractedPlayer(String playerName) {
         this.lastInteractedPlayer = playerName;
-        markInteracted();
     }
 
     /**
@@ -503,28 +637,31 @@ public class SpawnerData {
         this.sellValueDirty = true;
     }
 
+    public double getAccumulatedSellValue() {
+        return accumulatedSellValue.get();
+    }
+
     /**
      * Updates the accumulated sell value for specific items being added
      * @param itemsAdded Map of item signatures to quantities added
      * @param priceCache Price cache from loot config
      */
-    public void incrementSellValue(Map<VirtualInventory.ItemSignature, Long> itemsAdded,
-                                   Map<String, Double> priceCache) {
+    public void incrementSellValue(Map<ItemSignature, Long> itemsAdded, Map<String, Double> priceCache) {
         if (itemsAdded == null || itemsAdded.isEmpty()) {
             return;
         }
 
         double addedValue = 0.0;
-        for (Map.Entry<VirtualInventory.ItemSignature, Long> entry : itemsAdded.entrySet()) {
-            ItemStack template = entry.getKey().getTemplate();
-            long amount = entry.getValue();
-            double itemPrice = findItemPrice(template, priceCache);
+        for (Map.Entry<ItemSignature, Long> entry : itemsAdded.entrySet()) {
+            double itemPrice = findItemPrice(entry.getKey(), priceCache);
             if (itemPrice > 0.0) {
-                addedValue += itemPrice * amount;
+                addedValue += itemPrice * entry.getValue();
             }
         }
 
-        this.accumulatedSellValue += addedValue;
+        if (addedValue > 0.0) {
+            this.accumulatedSellValue.addAndGet(addedValue);
+        }
         this.sellValueDirty = false;
     }
 
@@ -538,25 +675,39 @@ public class SpawnerData {
             return;
         }
 
-        // Consolidate removed items
-        Map<VirtualInventory.ItemSignature, Long> consolidated = new java.util.HashMap<>();
+        Map<ItemSignature, Long> consolidated = new java.util.HashMap<>();
         for (ItemStack item : itemsRemoved) {
             if (item == null || item.getAmount() <= 0) continue;
-            VirtualInventory.ItemSignature sig = new VirtualInventory.ItemSignature(item);
+            ItemSignature sig = VirtualInventory.getSignature(item);
             consolidated.merge(sig, (long) item.getAmount(), Long::sum);
         }
 
+        decrementSellValue(consolidated, priceCache);
+    }
+
+    /**
+     * Decrements the accumulated sell value when already-consolidated items are removed.
+     * @param itemsRemoved Map of item signatures to quantities removed
+     * @param priceCache Price cache from loot config
+     */
+    public void decrementSellValue(Map<ItemSignature, Long> itemsRemoved, Map<String, Double> priceCache) {
+        if (itemsRemoved == null || itemsRemoved.isEmpty()) {
+            return;
+        }
+
         double removedValue = 0.0;
-        for (Map.Entry<VirtualInventory.ItemSignature, Long> entry : consolidated.entrySet()) {
-            ItemStack template = entry.getKey().getTemplate();
-            long amount = entry.getValue();
-            double itemPrice = findItemPrice(template, priceCache);
+        for (Map.Entry<ItemSignature, Long> entry : itemsRemoved.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) {
+                continue;
+            }
+
+            double itemPrice = findItemPrice(entry.getKey(), priceCache);
             if (itemPrice > 0.0) {
-                removedValue += itemPrice * amount;
+                removedValue += itemPrice * entry.getValue().longValue();
             }
         }
 
-        this.accumulatedSellValue = Math.max(0.0, this.accumulatedSellValue - removedValue);
+        subtractAccumulatedSellValue(removedValue);
     }
 
     /**
@@ -565,7 +716,7 @@ public class SpawnerData {
      */
     public void recalculateSellValue() {
         if (lootConfig == null) {
-            this.accumulatedSellValue = 0.0;
+            this.accumulatedSellValue.set(0.0);
             this.sellValueDirty = false;
             return;
         }
@@ -574,39 +725,58 @@ public class SpawnerData {
         Map<String, Double> priceCache = createPriceCache();
 
         // Calculate from current inventory
-        Map<VirtualInventory.ItemSignature, Long> items = virtualInventory.getConsolidatedItems();
+        Map<ItemSignature, Long> items = virtualInventory.getConsolidatedItems();
         double totalValue = 0.0;
 
-        for (Map.Entry<VirtualInventory.ItemSignature, Long> entry : items.entrySet()) {
-            ItemStack template = entry.getKey().getTemplate();
-            long amount = entry.getValue();
-            double itemPrice = findItemPrice(template, priceCache);
+        for (Map.Entry<ItemSignature, Long> entry : items.entrySet()) {
+            double itemPrice = findItemPrice(entry.getKey(), priceCache);
             if (itemPrice > 0.0) {
-                totalValue += itemPrice * amount;
+                totalValue += itemPrice * entry.getValue().longValue();
             }
         }
 
-        this.accumulatedSellValue = totalValue;
+        this.accumulatedSellValue.set(totalValue);
         this.sellValueDirty = false;
     }
 
+    private void subtractAccumulatedSellValue(double removedValue) {
+        if (removedValue <= 0.0) {
+            return;
+        }
+
+        double current;
+        double updated;
+        do {
+            current = accumulatedSellValue.get();
+            updated = Math.max(0.0, current - removedValue);
+        } while (!accumulatedSellValue.compareAndSet(current, updated));
+    }
+
     /**
-     * Gets the price cache from loot config
+     * Gets the price cache from loot config.
+     * Prefers live prices from ItemPriceManager to avoid startup timing issues where
+     * shop plugin prices aren't yet available when LootItem.sellPrice is baked in.
      */
     public Map<String, Double> createPriceCache() {
         if (lootConfig == null) {
             return new java.util.HashMap<>();
         }
 
+        github.nighter.smartspawner.hooks.economy.ItemPriceManager priceManager = plugin.getItemPriceManager();
         Map<String, Double> cache = new java.util.HashMap<>();
         java.util.List<LootItem> allLootItems = lootConfig.getAllItems();
 
         for (LootItem lootItem : allLootItems) {
-            if (lootItem.sellPrice() > 0.0) {
-                ItemStack template = lootItem.createItemStack(new java.util.Random());
+            // Use live price from ItemPriceManager; fall back to baked sellPrice if unavailable
+            double price = (priceManager != null) ? priceManager.getPrice(lootItem.material()) : 0.0;
+            if (price <= 0.0) {
+                price = lootItem.sellPrice();
+            }
+            if (price > 0.0) {
+                ItemStack template = lootItem.createItemStack();
                 if (template != null) {
                     String key = createItemKey(template);
-                    cache.put(key, lootItem.sellPrice());
+                    cache.put(key, price);
                 }
             }
         }
@@ -617,54 +787,55 @@ public class SpawnerData {
     /**
      * Finds item price using the cache
      */
-    private double findItemPrice(ItemStack item, Map<String, Double> priceCache) {
-        if (item == null || priceCache == null) {
+    private double findItemPrice(ItemSignature itemSignature, Map<String, Double> priceCache) {
+        if (priceCache == null) {
             return 0.0;
         }
-        String itemKey = createItemKey(item);
+        String itemKey = createItemKey(itemSignature);
         Double price = priceCache.get(itemKey);
         return price != null ? price : 0.0;
     }
 
     /**
-     * Creates a unique key for an item (same logic as SpawnerSellManager)
+     * Convenience overload
      */
-    private String createItemKey(ItemStack item) {
-        if (item == null) {
-            return "null";
-        }
+    private String createItemKey(ItemStack itemStack) {
+        if (itemStack == null) return "null";
 
+        return createItemKey(new ItemSignature(itemStack));
+    }
+
+    /**
+     * Creates a unique key for an item (same logic as SpawnerSellManager)
+     * TODO: this feels very wrong ngl
+     */
+    private String createItemKey(ItemSignature itemSignature) {
         StringBuilder key = new StringBuilder();
-        key.append(item.getType().name());
+        key.append(itemSignature.getMaterial().name());
 
         // Add enchantments if present
-        if (item.hasItemMeta() && item.getItemMeta().hasEnchants()) {
+        ItemMeta meta = itemSignature.getUnsafeTemplateRef().getItemMeta(); // Read-only
+        if (itemSignature.hasItemMeta() && meta.hasEnchants()) {
             key.append("_enchants:");
-            item.getItemMeta().getEnchants().entrySet().stream()
+            meta.getEnchants().entrySet().stream()
                     .sorted(java.util.Map.Entry.comparingByKey(java.util.Comparator.comparing(enchantment -> enchantment.getKey().toString())))
                     .forEach(entry -> key.append(entry.getKey().getKey()).append(":").append(entry.getValue()).append(","));
         }
 
-        // Add custom model data if present
-        if (item.hasItemMeta() && item.getItemMeta().hasCustomModelData()) {
-            key.append("_cmd:").append(item.getItemMeta().getCustomModelData());
-        }
-
         // Add display name if present
-        if (item.hasItemMeta() && item.getItemMeta().hasDisplayName()) {
-            key.append("_name:").append(item.getItemMeta().getDisplayName());
+        if (itemSignature.hasItemMeta() && meta.hasDisplayName()) {
+            key.append("_name:").append(meta.displayName());
         }
 
         return key.toString();
     }
 
     /**
-     * Adds items to virtual inventory and updates accumulated sell value
-     * This is the preferred method to add items to maintain accurate sell value cache
-     * THREAD-SAFE: Uses inventoryLock to ensure atomicity
-     * @param items Items to add
+     * Adds already-consolidated items to virtual inventory and updates accumulated sell value.
+     * THREAD-SAFE: Uses inventoryLock to ensure atomicity.
+     * @param items Items to add, keyed by the same signature used by VirtualInventory
      */
-    public void addItemsAndUpdateSellValue(List<ItemStack> items) {
+    public void addItemsAndUpdateSellValue(Map<ItemSignature, Long> items) {
         if (items == null || items.isEmpty()) {
             return;
         }
@@ -672,21 +843,12 @@ public class SpawnerData {
         // CRITICAL: Acquire inventoryLock to ensure VirtualInventory remains source of truth
         inventoryLock.lock();
         try {
-            // Consolidate items being added for efficient price lookup
-            Map<VirtualInventory.ItemSignature, Long> itemsToAdd = new java.util.HashMap<>();
-            for (ItemStack item : items) {
-                if (item == null || item.getAmount() <= 0) continue;
-                VirtualInventory.ItemSignature sig = new VirtualInventory.ItemSignature(item);
-                itemsToAdd.merge(sig, (long) item.getAmount(), Long::sum);
-            }
-
-            // Add to VirtualInventory (source of truth) - this operation is atomic within the lock
             virtualInventory.addItems(items);
 
             // Update sell value atomically
             if (!sellValueDirty) {
                 Map<String, Double> priceCache = createPriceCache();
-                incrementSellValue(itemsToAdd, priceCache);
+                incrementSellValue(items, priceCache);
             }
         } finally {
             inventoryLock.unlock();
@@ -704,7 +866,27 @@ public class SpawnerData {
             return true;
         }
 
-        // CRITICAL: Acquire inventoryLock to ensure VirtualInventory remains source of truth
+        Map<ItemSignature, Long> itemsToRemove = new java.util.HashMap<>();
+        for (ItemStack item : items) {
+            if (item == null || item.getAmount() <= 0) continue;
+            ItemSignature sig = VirtualInventory.getSignature(item);
+            itemsToRemove.merge(sig, (long) item.getAmount(), Long::sum);
+        }
+
+        return removeItemsAndUpdateSellValue(itemsToRemove);
+    }
+
+    /**
+     * Removes already-consolidated items from virtual inventory and updates accumulated sell value.
+     * THREAD-SAFE: Uses inventoryLock to ensure atomicity.
+     * @param items Items to remove, keyed by the same signature used by VirtualInventory
+     * @return true if items were removed successfully
+     */
+    public boolean removeItemsAndUpdateSellValue(Map<ItemSignature, Long> items) {
+        if (items == null || items.isEmpty()) {
+            return true;
+        }
+
         inventoryLock.lock();
         try {
             // Remove from VirtualInventory (source of truth) - atomic operation within lock
@@ -721,42 +903,42 @@ public class SpawnerData {
             inventoryLock.unlock();
         }
     }
-    
-    public synchronized void storePreGeneratedLoot(List<ItemStack> items, int experience) {
+
+    public synchronized void storePreGeneratedLoot(Map<ItemSignature, Long> items, long experience) {
         this.preGeneratedItems = items;
         this.preGeneratedExperience = experience;
     }
-    
-    public synchronized List<ItemStack> getAndClearPreGeneratedItems() {
-        List<ItemStack> items = preGeneratedItems;
+
+    public synchronized Map<ItemSignature, Long> getAndClearPreGeneratedItems() {
+        Map<ItemSignature, Long> items = preGeneratedItems;
         preGeneratedItems = null;
         return items;
     }
-    
-    public synchronized int getAndClearPreGeneratedExperience() {
-        int exp = preGeneratedExperience;
+
+    public synchronized long getAndClearPreGeneratedExperience() {
+        long exp = preGeneratedExperience;
         preGeneratedExperience = 0;
         return exp;
     }
-    
+
     public synchronized boolean hasPreGeneratedLoot() {
         return (preGeneratedItems != null && !preGeneratedItems.isEmpty()) || preGeneratedExperience > 0;
     }
-    
+
     public synchronized void setPreGenerating(boolean generating) {
         this.isPreGenerating = generating;
     }
-    
+
     public synchronized boolean isPreGenerating() {
         return isPreGenerating;
     }
-    
+
     public synchronized void clearPreGeneratedLoot() {
         preGeneratedItems = null;
         preGeneratedExperience = 0;
         isPreGenerating = false;
     }
-    
+
     /**
      * Checks if this is an item spawner (spawns items instead of entities)
      * @return true if this spawner spawns items

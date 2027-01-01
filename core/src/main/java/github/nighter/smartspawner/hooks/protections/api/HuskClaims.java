@@ -1,5 +1,6 @@
 package github.nighter.smartspawner.hooks.protections.api;
 
+import github.nighter.smartspawner.hooks.protections.ProtectionHook;
 import net.william278.huskclaims.api.BukkitHuskClaimsAPI;
 import net.william278.huskclaims.libraries.cloplib.operation.OperationType;
 import net.william278.huskclaims.position.Position;
@@ -7,22 +8,25 @@ import net.william278.huskclaims.user.OnlineUser;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
-public class HuskClaims {
+public class HuskClaims implements ProtectionHook {
+
+    @Override
+    public boolean canBreak(Player player, Location location) {
+        return checkPermission(player, location);
+    }
+
+    @Override
+    public boolean canStack(Player player, Location location) {
+        return checkPermission(player, location);
+    }
+
+    @Override
+    public boolean canOpenMenu(Player player, Location location) {
+        return checkPermission(player, location);
+    }
 
     private static BukkitHuskClaimsAPI getAPI() {
         return BukkitHuskClaimsAPI.getInstance();
-    }
-
-    public static boolean canInteract(Player player, Location location) {
-        return checkPermission(player, location);
-    }
-
-    public static boolean canBreak(Player player, Location location) {
-        return checkPermission(player, location);
-    }
-
-    public static boolean canPlace(Player player, Location location) {
-        return checkPermission(player, location);
     }
 
     private static boolean checkPermission(Player player, Location location) {

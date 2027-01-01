@@ -1,282 +1,314 @@
 package github.nighter.smartspawner.spawner.config;
 
 import github.nighter.smartspawner.SmartSpawner;
-import github.nighter.smartspawner.hooks.economy.ItemPriceManager;
 import github.nighter.smartspawner.spawner.lootgen.loot.EntityLootConfig;
 import github.nighter.smartspawner.spawner.lootgen.loot.LootItem;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.potion.PotionType;
+import org.bukkit.inventory.ItemStack;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Manages the item spawner settings configuration
+ * Loads {@code spawner_items.yml}: one base spawner per item, keyed by the item itself, plus any
+ * number of custom spawners under {@code custom_spawners}. See {@link SpawnerFileLayout} for the shape.
+ *
+ * <p>A custom spawner inherits its head, {@code nbt_data} and {@code experience} from the base spawner
+ * of the same item when it leaves them out. Its loot is never inherited.</p>
  */
 public class ItemSpawnerSettingsConfig {
+    private static final String RESOURCE = "spawner_items.yml";
+    /** Replaced by {@link #RESOURCE} in 1.8.0. Never read, only reported once. */
+    private static final String LEGACY_RESOURCE = "item_spawners_settings.yml";
+    private static final String TYPE_KEY = "item";
+
     private final SmartSpawner plugin;
-    private FileConfiguration config;
     private final File configFile;
-    
-    // Item head data
-    private Material defaultMaterial;
-    private final Map<Material, ItemHeadData> itemHeadMap = new EnumMap<>(Material.class);
-    private final Set<Material> validItemSpawnerMaterials = new HashSet<>();
-    
-    // Loot data for item spawners
-    private final Map<Material, EntityLootConfig> itemLootConfigs = new ConcurrentHashMap<>();
-    
+
+    private final Map<String, ItemDefinition> definitionsByName = new LinkedHashMap<>();
+    private final Map<String, String> aliasToName = new HashMap<>();
+    private final Map<Material, ItemDefinition> baseDefinitions = new EnumMap<>(Material.class);
+    private final Map<String, String> sectionPaths = new HashMap<>();
+
     public ItemSpawnerSettingsConfig(SmartSpawner plugin) {
         this.plugin = plugin;
-        this.configFile = new File(plugin.getDataFolder(), "item_spawners_settings.yml");
+        this.configFile = new File(plugin.getDataFolder(), RESOURCE);
     }
-    
+
     /**
      * Load or create the item spawners settings configuration
      */
     public void load() {
-        // Create config file if it doesn't exist
         if (!configFile.exists()) {
             saveDefaultConfig();
+            SupersededConfigNotice.warn(plugin, RESOURCE, LEGACY_RESOURCE);
         }
-        
-        // Load the configuration
-        config = YamlConfiguration.loadConfiguration(configFile);
-        
-        // Parse configuration
-        parseConfig();
+
+        YamlConfiguration config = YamlConfiguration.loadConfiguration(configFile);
+        if (SpawnerFileLayout.isLegacy(config, TYPE_KEY)) {
+            SpawnerFileLayout.backup(configFile, plugin.getLogger());
+            SpawnerFileLayout.convertLegacy(config, TYPE_KEY, ItemSpawnerSettingsConfig::baseIdOf);
+            try {
+                config.save(configFile);
+            } catch (IOException e) {
+                plugin.getLogger().severe("Failed to save converted " + RESOURCE + ": " + e.getMessage());
+            }
+        }
+
+        parseConfig(config);
     }
-    
+
+    public void reload() {
+        load();
+    }
+
     /**
      * Save the default configuration from resources
      */
     private void saveDefaultConfig() {
         try {
-            InputStream inputStream = plugin.getResource("item_spawners_settings.yml");
+            InputStream inputStream = plugin.getResource(RESOURCE);
             if (inputStream == null) {
-                plugin.getLogger().warning("Could not find item_spawners_settings.yml in plugin resources");
                 return;
             }
-            
+
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
                  BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(configFile), StandardCharsets.UTF_8))) {
-                
+
                 String line;
                 while ((line = reader.readLine()) != null) {
                     writer.write(line);
                     writer.newLine();
                 }
             }
-            
-            plugin.getLogger().info("Created default item_spawners_settings.yml configuration");
         } catch (IOException e) {
-            plugin.getLogger().severe("Failed to create default item_spawners_settings.yml: " + e.getMessage());
+            plugin.getLogger().severe("Failed to create default spawner_items.yml: " + e.getMessage());
         }
     }
-    
-    /**
-     * Parse the configuration and populate item head data
-     */
-    private void parseConfig() {
-        itemHeadMap.clear();
-        validItemSpawnerMaterials.clear();
-        itemLootConfigs.clear();
-        
-        // Get default material
-        String defaultMaterialName = config.getString("default_material", "SPAWNER");
-        try {
-            defaultMaterial = Material.valueOf(defaultMaterialName.toUpperCase());
-        } catch (IllegalArgumentException e) {
-            plugin.getLogger().warning("Invalid default_material in item_spawners_settings.yml: " + defaultMaterialName + ", using SPAWNER");
-            defaultMaterial = Material.SPAWNER;
-        }
-        
-        // Parse each item's configuration
-        for (String materialName : config.getKeys(false)) {
-            // Skip special keys
-            if (materialName.equals("default_material")) {
-                continue;
-            }
-            
-            // Validate material type
-            Material material;
-            try {
-                material = Material.valueOf(materialName.toUpperCase());
-            } catch (IllegalArgumentException e) {
-                plugin.getLogger().warning("Material '" + materialName + "' is invalid or not available in server version " + plugin.getServer().getBukkitVersion());
-                continue;
-            }
-            
-            ConfigurationSection itemSection = config.getConfigurationSection(materialName);
-            if (itemSection == null) continue;
-            
-            // Verify the material field matches
-            String configMaterial = itemSection.getString("material");
-            if (configMaterial == null || !configMaterial.equalsIgnoreCase(materialName)) {
-                plugin.getLogger().warning("Material mismatch for " + materialName + " in item_spawners_settings.yml");
-                continue;
-            }
-            
-            // Parse head texture data
-            parseHeadTexture(material, itemSection);
-            
-            // Parse loot data
-            parseLootData(material, itemSection);
-            
-            // Add to valid materials set
-            validItemSpawnerMaterials.add(material);
-        }
-        
-        plugin.getLogger().info("Loaded " + validItemSpawnerMaterials.size() + " item spawner configurations");
+
+    private static Material materialOf(String raw) {
+        String name = SpawnerConfigName.normalize(raw).toUpperCase(Locale.ROOT);
+        if (name.isEmpty()) return null;
+        Material material = Material.getMaterial(name);
+        return material != null && material.isItem() && !material.isAir() ? material : null;
     }
-    
-    /**
-     * Parse loot configuration for an item spawner
-     */
-    private void parseLootData(Material material, ConfigurationSection itemSection) {
-        int experience = itemSection.getInt("experience", 0);
-        List<LootItem> items = new ArrayList<>();
-        
-        // Cache price manager reference for better performance
-        ItemPriceManager priceManager = plugin.getItemPriceManager();
-        
-        ConfigurationSection lootSection = itemSection.getConfigurationSection("loot");
-        if (lootSection != null) {
-            for (String itemKey : lootSection.getKeys(false)) {
-                ConfigurationSection lootItemSection = lootSection.getConfigurationSection(itemKey);
-                if (lootItemSection == null) continue;
-                
-                try {
-                    // Get the material
-                    Material lootMaterial;
-                    try {
-                        lootMaterial = Material.valueOf(itemKey.toUpperCase());
-                    } catch (IllegalArgumentException e) {
-                        plugin.getLogger().warning("Material '" + itemKey + "' is not available in server version " +
-                                plugin.getServer().getBukkitVersion() + " - skipping for item spawner " + material.name());
-                        continue;
-                    }
-                    
-                    String[] amounts = lootItemSection.getString("amount", "1-1").split("-");
-                    int minAmount = Integer.parseInt(amounts[0]);
-                    int maxAmount = Integer.parseInt(amounts.length > 1 ? amounts[1] : amounts[0]);
-                    double chance = lootItemSection.getDouble("chance", 100.0);
-                    
-                    double sellPrice = 0.0;
-                    if (priceManager != null) {
-                        sellPrice = priceManager.getPrice(lootMaterial);
-                    }
-                    
-                    // Item spawners don't need durability or potion type
-                    Integer minDurability = null;
-                    Integer maxDurability = null;
-                    PotionType potionType = null;
-                    
-                    LootItem lootItem = new LootItem(lootMaterial, minAmount, maxAmount, chance, 
-                            minDurability, maxDurability, potionType, sellPrice);
-                    items.add(lootItem);
-                } catch (Exception e) {
-                    plugin.getLogger().warning("Error parsing loot item " + itemKey + " for item spawner " + material.name() + ": " + e.getMessage());
+
+    private static String baseIdOf(String raw) {
+        Material material = materialOf(raw);
+        return material == null ? null : baseId(material);
+    }
+
+    private static String baseId(Material material) {
+        return material.name().toLowerCase(Locale.ROOT);
+    }
+
+    private void parseConfig(FileConfiguration config) {
+        SpawnerNameNotices.reset();
+        definitionsByName.clear();
+        aliasToName.clear();
+        baseDefinitions.clear();
+        sectionPaths.clear();
+
+        for (String key : config.getKeys(false)) {
+            if (key.equals(SpawnerFileLayout.CUSTOM_SECTION)) continue;
+            ConfigurationSection section = config.getConfigurationSection(key);
+            if (section == null) continue;
+
+            Material material = materialOf(key);
+            if (material == null) {
+                plugin.getLogger().warning("'" + key + "' in " + RESOURCE + " is not an item name. Custom spawners go under "
+                        + SpawnerFileLayout.CUSTOM_SECTION + ".");
+                continue;
+            }
+            String id = baseId(material);
+            if (definitionsByName.containsKey(id)) {
+                plugin.getLogger().warning("'" + key + "' in " + RESOURCE + " repeats the " + id + " spawner and is ignored.");
+                continue;
+            }
+            register(parseEntry(id, material, section, true, null), key);
+        }
+
+        ConfigurationSection customs = config.getConfigurationSection(SpawnerFileLayout.CUSTOM_SECTION);
+        if (customs != null) {
+            for (String key : customs.getKeys(false)) {
+                ConfigurationSection section = customs.getConfigurationSection(key);
+                if (section == null) continue;
+                String id = SpawnerConfigName.normalize(key);
+                String label = "custom spawner '" + key + "' in " + RESOURCE;
+                if (id.isEmpty() || materialOf(id) != null) {
+                    plugin.getLogger().warning(label + " uses an item name. Give it a name of its own.");
+                    continue;
                 }
+                if (definitionsByName.containsKey(id)) {
+                    plugin.getLogger().warning(label + " repeats another spawner's name and is ignored.");
+                    continue;
+                }
+                Material material = materialOf(section.getString(TYPE_KEY, ""));
+                if (material == null) {
+                    plugin.getLogger().warning(label + " needs a valid '" + TYPE_KEY + "'.");
+                    continue;
+                }
+                register(parseEntry(id, material, section, false, baseDefinitions.get(material)),
+                        SpawnerFileLayout.CUSTOM_SECTION + "." + key);
             }
         }
-        
-        // Create and store EntityLootConfig
-        EntityLootConfig lootConfig = new EntityLootConfig(experience, items);
-        itemLootConfigs.put(material, lootConfig);
-    }
-    
-    /**
-     * Parse head texture configuration for an item
-     */
-    private void parseHeadTexture(Material material, ConfigurationSection itemSection) {
-        ConfigurationSection headSection = itemSection.getConfigurationSection("head_texture");
-        if (headSection == null) {
-            return;
+
+        for (ItemDefinition definition : definitionsByName.values()) {
+            for (String alias : definition.aliases()) {
+                String name = SpawnerConfigName.normalize(alias);
+                if (name.isEmpty() || definitionsByName.containsKey(name) || aliasToName.containsKey(name)) {
+                    plugin.getLogger().warning("Alias '" + alias + "' of " + definition.name() + " in " + RESOURCE
+                            + " is already a spawner name and is ignored.");
+                    continue;
+                }
+                aliasToName.put(name, definition.name());
+            }
         }
-        
-        String headMaterialName = headSection.getString("material", material.name());
-        String customTexture = headSection.getString("custom_texture");
-        
-        // Validate material
-        Material headMaterial;
+    }
+
+    private void register(ItemDefinition definition, String sectionPath) {
+        definitionsByName.put(definition.name(), definition);
+        sectionPaths.put(definition.name(), sectionPath);
+        if (definition.base()) {
+            baseDefinitions.put(definition.material(), definition);
+        }
+    }
+
+    private ItemDefinition parseEntry(String id, Material material, ConfigurationSection section, boolean base,
+                                      ItemDefinition inherited) {
+        String label = id + " in " + RESOURCE;
+
+        int experience = section.contains("experience") || inherited == null
+                ? section.getInt("experience", 0)
+                : inherited.lootConfig().experience();
+        EntityLootConfig lootConfig = new EntityLootConfig(experience, parseLoot(section, id));
+
+        SpawnerHead head = SpawnerHead.parse(section, material, label, plugin.getLogger());
+        if (head == null) head = inherited != null ? inherited.head() : new SpawnerHead(material, null);
+
+        ItemStack displayItem = section.contains("nbt_data") || inherited == null
+                ? parseDisplayItem(section, label)
+                : inherited.displayItem();
+
+        String displayName = section.getString("display_name");
+        if (displayName != null && displayName.isBlank()) displayName = null;
+
+        return new ItemDefinition(id, material, base, displayName, lootConfig, head, displayItem,
+                List.copyOf(section.getStringList(SpawnerFileLayout.ALIASES)));
+    }
+
+    private List<LootItem> parseLoot(ConfigurationSection section, String id) {
+        List<LootItem> items = new ArrayList<>();
+        ConfigurationSection lootSection = section.getConfigurationSection("loot");
+        if (lootSection == null) {
+            return items;
+        }
+        for (String itemKey : lootSection.getKeys(false)) {
+            ConfigurationSection lootItemSection = lootSection.getConfigurationSection(itemKey);
+            if (lootItemSection == null) continue;
+            LootItem lootItem = LootEntryParser.parse(lootItemSection, itemKey, plugin.getItemPriceManager(),
+                    plugin.getLogger(), "item spawner " + id);
+            if (lootItem != null) {
+                items.add(lootItem);
+            }
+        }
+        return items;
+    }
+
+    private ItemStack parseDisplayItem(ConfigurationSection section, String label) {
+        String rawItem = section.getString("nbt_data");
+        if (rawItem == null || rawItem.isBlank()) {
+            return null;
+        }
         try {
-            headMaterial = Material.valueOf(headMaterialName.toUpperCase());
-            if (!headMaterial.isItem()) {
-                plugin.getLogger().warning("Material " + headMaterialName + " for " + material + " is not an item, using the item itself");
-                headMaterial = material;
-            }
+            return ConfiguredItemParser.parse(rawItem).asQuantity(1);
         } catch (IllegalArgumentException e) {
-            plugin.getLogger().warning("Invalid head material " + headMaterialName + " for " + material + ", using the item itself");
-            headMaterial = material;
+            plugin.getLogger().warning("Invalid nbt_data for " + label + ": " + e.getMessage());
+            return null;
         }
-        
-        // Store item head data
-        itemHeadMap.put(material, new ItemHeadData(headMaterial, customTexture));
     }
-    
-    /**
-     * Get the head texture data for an item material
-     */
-    public ItemHeadData getHeadData(Material material) {
-        return itemHeadMap.getOrDefault(material, new ItemHeadData(defaultMaterial, null));
+
+    // ===== Lookups =====
+
+    /** The spawner with exactly this name. */
+    public ItemDefinition getDefinition(String name) {
+        return definitionsByName.get(SpawnerConfigName.normalize(name));
     }
-    
+
     /**
-     * Get the loot configuration for an item spawner material
+     * The spawner a stored or typed name stands for: its own name, one of its {@code aliases}, or a
+     * 1.8 {@code <item>_spawner} name. Null when nothing matches.
      */
+    public ItemDefinition resolve(String name) {
+        String normalized = SpawnerConfigName.normalize(name);
+        if (normalized.isEmpty()) return null;
+        ItemDefinition definition = definitionsByName.get(normalized);
+        if (definition != null) return definition;
+        String aliased = aliasToName.get(normalized);
+        if (aliased != null) return definitionsByName.get(aliased);
+        String legacy = SpawnerFileLayout.legacyBaseId(normalized);
+        return legacy == null ? null : definitionsByName.get(legacy);
+    }
+
+    /** The base spawner of an item, used for unknown names. */
+    public ItemDefinition getBaseDefinition(Material material) {
+        return material == null ? null : baseDefinitions.get(material);
+    }
+
+    /** The spawner a stored name stands for, or the item's base spawner when the name is gone. */
+    public ItemDefinition resolveOrBase(String name, Material material) {
+        ItemDefinition definition = resolve(name);
+        return definition != null && definition.material() == material ? definition : getBaseDefinition(material);
+    }
+
+    public Set<String> getDefinitionNames() {
+        return Collections.unmodifiableSet(definitionsByName.keySet());
+    }
+
+    /** Where a spawner lives in the file, for the loot editor: {@code diamond} or {@code custom_spawners.x}. */
+    public String getSectionPath(String name) {
+        return sectionPaths.get(SpawnerConfigName.normalize(name));
+    }
+
+    /** Loot of the item's base spawner. */
     public EntityLootConfig getLootConfig(Material material) {
-        return itemLootConfigs.get(material);
+        ItemDefinition definition = getBaseDefinition(material);
+        return definition == null ? null : definition.lootConfig();
     }
-    
-    /**
-     * Check if a material is a valid item spawner type
-     */
-    public boolean isValidItemSpawner(Material material) {
-        return validItemSpawnerMaterials.contains(material);
+
+    /** Head of the item's base spawner, never null. */
+    public SpawnerHead getBaseHead(Material material) {
+        ItemDefinition definition = getBaseDefinition(material);
+        return definition != null ? definition.head() : new SpawnerHead(material, null);
     }
-    
-    /**
-     * Get all valid item spawner materials
-     */
-    public Set<Material> getValidItemSpawnerMaterials() {
-        return Collections.unmodifiableSet(validItemSpawnerMaterials);
-    }
-    
-    /**
-     * Reload the configuration
-     */
-    public void reload() {
-        load();
-    }
-    
-    /**
-     * Data class for item head information
-     */
-    public static class ItemHeadData {
-        private final Material material;
-        private final String customTexture;
-        
-        public ItemHeadData(Material material, String customTexture) {
-            this.material = material;
-            this.customTexture = customTexture;
+
+    /** The item rendered inside the spawner cage: {@code nbt_data}, else the first loot template. */
+    public ItemStack getDisplayItem(String configName, Material fallback) {
+        ItemDefinition definition = resolveOrBase(configName, fallback);
+        if (definition == null) {
+            return new ItemStack(fallback, 1);
         }
-        
-        public Material getMaterial() {
-            return material;
+        if (definition.displayItem() != null) {
+            return definition.displayItem().clone();
         }
-        
-        public String getCustomTexture() {
-            return customTexture;
+        for (LootItem lootItem : definition.lootConfig().getAllItems()) {
+            if (lootItem.template() != null) return lootItem.template().asQuantity(1);
         }
-        
-        public boolean hasCustomTexture() {
-            return customTexture != null && !customTexture.isEmpty() && !customTexture.equalsIgnoreCase("null");
-        }
+        return new ItemStack(definition.material(), 1);
     }
+
+    /**
+     * One spawner from the file.
+     *
+     * @param base        true for the item's own entry, false for one under {@code custom_spawners}
+     * @param displayName replaces the item name everywhere players see this spawner, or null
+     * @param displayItem item shown in the spawner cage from {@code nbt_data}, or null
+     */
+    public record ItemDefinition(String name, Material material, boolean base, String displayName,
+                                 EntityLootConfig lootConfig, SpawnerHead head, ItemStack displayItem,
+                                 List<String> aliases) {}
 }

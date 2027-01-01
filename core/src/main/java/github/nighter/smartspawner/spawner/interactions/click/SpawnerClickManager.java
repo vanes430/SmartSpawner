@@ -4,7 +4,6 @@ import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.hooks.protections.CheckOpenMenu;
 import github.nighter.smartspawner.language.MessageService;
 import github.nighter.smartspawner.spawner.gui.main.SpawnerMenuUI;
-import github.nighter.smartspawner.spawner.gui.main.SpawnerMenuFormUI;
 import github.nighter.smartspawner.spawner.interactions.stack.SpawnerStackHandler;
 import github.nighter.smartspawner.spawner.interactions.type.SpawnEggHandler;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
@@ -19,6 +18,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.Map;
@@ -35,10 +35,12 @@ public class SpawnerClickManager implements Listener {
     private final SpawnEggHandler spawnEggHandler;
     private final SpawnerStackHandler spawnerStackHandler;
     private final SpawnerMenuUI spawnerMenuUI;
-    private final SpawnerMenuFormUI spawnerMenuFormUI;
 
     // Use ConcurrentHashMap for thread safety without explicit synchronization
     private final Map<UUID, Long> playerCooldowns = new ConcurrentHashMap<>();
+
+    // Cached config values for performance (avoid repeated lookups)
+    private boolean skipMainGui = false;
 
     public SpawnerClickManager(SmartSpawner plugin) {
         this.plugin = plugin;
@@ -47,8 +49,19 @@ public class SpawnerClickManager implements Listener {
         this.spawnEggHandler = plugin.getSpawnEggHandler();
         this.spawnerStackHandler = plugin.getSpawnerStackHandler();
         this.spawnerMenuUI = plugin.getSpawnerMenuUI();
-        this.spawnerMenuFormUI = plugin.getSpawnerMenuFormUI();
+
+        // Load cached config values
+        loadConfig();
         initCleanupTask();
+    }
+
+    /**
+     * Load and cache configuration values for performance.
+     * Should be called on initialization and after config reload.
+     */
+    public void loadConfig() {
+        // Cache skip_main_gui setting
+        this.skipMainGui = plugin.getGuiLayoutConfig().isSkipMainGui();
     }
 
     @EventHandler(priority = EventPriority.HIGH)
@@ -79,11 +92,6 @@ public class SpawnerClickManager implements Listener {
 
         // Allow normal block placement when sneaking with placeable block
         if (shouldAllowNormalBlockPlacement(player, itemType)) {
-            return;
-        }
-
-        // Special handling for Bedrock players using tools
-        if (isBedrockPlayerUsingTool(player, itemType)) {
             return;
         }
 
@@ -121,20 +129,6 @@ public class SpawnerClickManager implements Listener {
         return player.isSneaking() && itemType.isBlock() && itemType != Material.SPAWNER;
     }
 
-    private boolean isBedrockPlayerUsingTool(Player player, Material itemType) {
-        if (!isBedrockPlayer(player)) {
-            return false;
-        }
-
-        String itemName = itemType.name();
-        boolean isTool = itemName.endsWith("_PICKAXE") ||
-                itemName.endsWith("_SHOVEL") ||
-                itemName.endsWith("_HOE") ||
-                itemName.endsWith("_AXE");
-
-        return isTool;
-    }
-
     private boolean isArmor(Material material) {
         String name = material.name();
         return name.endsWith("_HELMET") ||
@@ -155,9 +149,15 @@ public class SpawnerClickManager implements Listener {
 
     private void handleSpawnerInteraction(Player player, Block block, ItemStack heldItem, Material itemType, SpawnerData spawner) {
 
+        // Block interaction while a sell is in progress
+        if (spawner.isSelling()) {
+            messageService.sendMessage(player, "general.action_in_progress");
+            return;
+        }
+
         // Check permission on claimed land
         if (!CheckOpenMenu.CanPlayerOpenMenu(player, block.getLocation())) {
-            messageService.sendMessage(player, "spawner_protected");
+            // The protection plugin that denied the action shows its own message; avoid a duplicate.
             return;
         }
 
@@ -178,30 +178,25 @@ public class SpawnerClickManager implements Listener {
     }
 
     private void openSpawnerMenu(Player player, SpawnerData spawner) {
-        // Check if the player is a Bedrock player and use FormUI
-        if (isBedrockPlayer(player)) {
-            if (spawnerMenuFormUI != null) {
-                spawnerMenuFormUI.openSpawnerForm(player, spawner);
-            } else {
-                // Fallback to standard GUI if FormUI not available
-                spawnerMenuUI.openSpawnerMenu(player, spawner, false);
-            }
-        } else {
-            // Open the regular GUI menu for Java players
-            spawnerMenuUI.openSpawnerMenu(player, spawner, false);
+        // Use cached value for performance (no method calls)
+        if (skipMainGui) {
+            // Open storage GUI directly
+            openStorageGui(player, spawner);
+            return;
         }
+
+        spawnerMenuUI.openSpawnerMenu(player, spawner, false);
+    }
+
+    private void openStorageGui(Player player, SpawnerData spawner) {
+        Inventory storageInventory = plugin.getSpawnerStorageUI()
+                .createStorageInventory(player, spawner, 1, -1);
+        player.openInventory(storageInventory);
+        plugin.getGuiButtonInteractionService().playOpenSound(player);
     }
 
     private boolean isSpawnEgg(Material material) {
         return material.name().endsWith("_SPAWN_EGG");
-    }
-
-    private boolean isBedrockPlayer(Player player) {
-        if (plugin.getIntegrationManager() == null || 
-            plugin.getIntegrationManager().getFloodgateHook() == null) {
-            return false;
-        }
-        return plugin.getIntegrationManager().getFloodgateHook().isBedrockPlayer(player);
     }
 
     private void initCleanupTask() {

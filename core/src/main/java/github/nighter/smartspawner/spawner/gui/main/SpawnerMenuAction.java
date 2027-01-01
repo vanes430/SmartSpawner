@@ -2,14 +2,15 @@ package github.nighter.smartspawner.spawner.gui.main;
 
 import github.nighter.smartspawner.SmartSpawner;
 import github.nighter.smartspawner.api.events.SpawnerExpClaimEvent;
+import github.nighter.smartspawner.api.gui.GuiLayoutType;
+import github.nighter.smartspawner.config.Config;
 import github.nighter.smartspawner.hooks.rpg.AuraSkillsIntegration;
 import github.nighter.smartspawner.language.LanguageManager;
 import github.nighter.smartspawner.language.MessageService;
-import github.nighter.smartspawner.spawner.gui.stacker.SpawnerStackerUI;
-import github.nighter.smartspawner.spawner.gui.storage.ui.SpawnerStorageUI;
+import github.nighter.smartspawner.spawner.gui.layout.GuiLayout;
+import github.nighter.smartspawner.spawner.gui.storage.SpawnerStorageUI;
 import github.nighter.smartspawner.spawner.gui.synchronization.SpawnerGuiViewManager;
 import github.nighter.smartspawner.spawner.properties.SpawnerData;
-import github.nighter.smartspawner.spawner.sell.SpawnerSellManager;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Particle;
@@ -21,14 +22,12 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
-import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.Damageable;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 public class SpawnerMenuAction implements Listener {
     private static final Set<Material> SPAWNER_INFO_MATERIALS = Set.of(
@@ -43,26 +42,19 @@ public class SpawnerMenuAction implements Listener {
     );
     private final SmartSpawner plugin;
     private final SpawnerMenuUI spawnerMenuUI;
-    private final SpawnerStackerUI spawnerStackerUI;
     private final SpawnerStorageUI spawnerStorageUI;
     private final SpawnerGuiViewManager spawnerGuiViewManager;
     private final LanguageManager languageManager;
     private final MessageService messageService;
-    private final SpawnerSellManager spawnerSellManager;
     private AuraSkillsIntegration auraSkills;
-
-    // Anti spam click properties
-    private final Map<UUID, Long> lastInfoClickTime = new ConcurrentHashMap<>();
 
     public SpawnerMenuAction(SmartSpawner plugin) {
         this.plugin = plugin;
         this.spawnerMenuUI = plugin.getSpawnerMenuUI();
-        this.spawnerStackerUI = plugin.getSpawnerStackerUI();
         this.spawnerStorageUI = plugin.getSpawnerStorageUI();
         this.spawnerGuiViewManager = plugin.getSpawnerGuiViewManager();
         this.languageManager = plugin.getLanguageManager();
         this.messageService = plugin.getMessageService();
-        this.spawnerSellManager = plugin.getSpawnerSellManager();
         this.auraSkills = plugin.getIntegrationManager().getAuraSkillsIntegration();
     }
 
@@ -98,13 +90,16 @@ public class SpawnerMenuAction implements Listener {
         int slot = event.getRawSlot();
         String clickType = getClickTypeString(event.getClick());
         
-        if (handleLayoutAction(player, spawner, slot, clickType)) {
+        if (handleLayoutAction(holder.getLayout(), player, spawner, slot, clickType)) {
             return;
         }
 
         // Fallback to legacy material-based handling for backward compatibility
         Material itemType = clickedItem.getType();
         if (itemType == Material.CHEST) {
+            if (!plugin.getGuiButtonInteractionService().tryUseAntiSpam(player)) {
+                return;
+            }
             handleStorageClick(player, spawner);
         } else if (SPAWNER_INFO_MATERIALS.contains(itemType)) {
             handleSpawnerInfoClick(player, spawner, event.getClick());
@@ -113,10 +108,8 @@ public class SpawnerMenuAction implements Listener {
         }
     }
 
-    private boolean handleLayoutAction(Player player, SpawnerData spawner, int slot, String clickType) {
-        var layoutConfig = plugin.getGuiLayoutConfig();
-        var layout = layoutConfig.getCurrentMainLayout();
-        
+    private boolean handleLayoutAction(GuiLayout layout, Player player, SpawnerData spawner,
+                                       int slot, String clickType) {
         if (layout == null) {
             return false;
         }
@@ -127,55 +120,76 @@ public class SpawnerMenuAction implements Listener {
         }
 
         var button = buttonOpt.get();
-        String action = button.getAction(clickType);
-        
-        if (action == null) {
-            return false;
+        String action = button.getActionWithFallback(clickType);
+
+        if (action == null || action.isEmpty()) {
+            // Button exists but no action for this click type
+            // Consume the click to prevent legacy material-based fallback from firing
+            return true;
+        }
+
+        if (action.equals("none")) {
+            return true; // Explicitly disabled action — consume click, do nothing
         }
 
         switch (action) {
             case "open_storage":
-                handleStorageClick(player, spawner);
-                return true;
-            case "open_stacker":
-                if (isClickTooFrequent(player)) {
+                if (!plugin.getGuiButtonInteractionService().tryUse(player, GuiLayoutType.MAIN_GUI, button)) {
                     return true;
                 }
-                // Check stacker permission and open stacker GUI
-                if (!player.hasPermission("smartspawner.stack")) {
-                    messageService.sendMessage(player, "no_permission");
-                    return true;
-                }
-                spawnerStackerUI.openStackerGui(player, spawner);
-                player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
+                plugin.getGuiButtonInteractionService().playNavigateSound(
+                        player, button, clickType);
+                handleStorageClick(player, spawner, false);
                 return true;
             case "sell_and_exp":
-                if (isClickTooFrequent(player)) {
+                if (!plugin.getGuiButtonInteractionService().tryUse(player, GuiLayoutType.MAIN_GUI, button)) {
                     return true;
                 }
                 // Check permissions for selling (same logic as handleSpawnerInfoClick)
                 if (!plugin.hasSellIntegration() || !player.hasPermission("smartspawner.sellall")) {
-                    messageService.sendMessage(player, "no_permission");
+                    messageService.sendMessage(player, "command.no_permission");
+                    plugin.getGuiButtonInteractionService().playFailSound(
+                            player, button, clickType);
                     return true;
                 }
-                // Collect EXP and sell items in storage
-                handleExpBottleClick(player, spawner, true);
-                handleSellAllItems(player, spawner);
+                // If no items to sell, still allow exp collection, without leaving the menu
+                if (spawner.getVirtualInventory().getUsedSlots() == 0) {
+                    boolean success;
+                    if (spawner.getSpawnerExp() > 0) {
+                        success = tryCollectExpForPlayer(player, spawner);
+                    } else {
+                        messageService.sendMessage(player, "storage.empty");
+                        success = false;
+                    }
+                    playActionResult(player, button, clickType, success);
+                    return true;
+                }
+                // Open confirmation GUI with exp collection enabled
+                plugin.getSpawnerSellConfirmUI().openSellConfirmGui(player, spawner,
+                    github.nighter.smartspawner.spawner.gui.sell.SpawnerSellConfirmUI.PreviousGui.MAIN_MENU,
+                        true, button, clickType);
                 return true;
             case "sell_all":
-                if (isClickTooFrequent(player)) {
+                if (!plugin.getGuiButtonInteractionService().tryUse(player, GuiLayoutType.MAIN_GUI, button)) {
                     return true;
                 }
                 // Check permissions for selling
                 if (!plugin.hasSellIntegration() || !player.hasPermission("smartspawner.sellall")) {
-                    messageService.sendMessage(player, "no_permission");
+                    messageService.sendMessage(player, "command.no_permission");
+                    plugin.getGuiButtonInteractionService().playFailSound(
+                            player, button, clickType);
                     return true;
                 }
                 // Sell all items only (no XP collection)
-                handleSellAllItems(player, spawner);
+                handleSellAllItems(player, spawner, false, button, clickType);
                 return true;
             case "collect_exp":
-                handleExpBottleClick(player, spawner, false);
+                if (!plugin.getGuiButtonInteractionService().tryUse(player, GuiLayoutType.MAIN_GUI, button)) {
+                    return true;
+                }
+                playActionResult(
+                        player, button, clickType,
+                        handleExpBottleAcceptedClick(player, spawner, false));
                 return true;
             default:
                 return false;
@@ -193,99 +207,142 @@ public class SpawnerMenuAction implements Listener {
     }
 
     public void handleStorageClick(Player player, SpawnerData spawner) {
-        Inventory pageInventory = spawnerStorageUI.createStorageInventory(spawner, 1, -1);
-        player.playSound(player.getLocation(), Sound.BLOCK_CHEST_OPEN, 1.0f, 1.0f);
-        player.closeInventory();
-        player.openInventory(pageInventory);
+        handleStorageClick(player, spawner, true);
     }
 
-    public void handleStorageClickBedrock(Player player, SpawnerData spawner) {
-        Inventory pageInventory = spawnerStorageUI.createStorageInventory(spawner, 1, -1);
-        player.playSound(player.getLocation(), Sound.BLOCK_CHEST_OPEN, 1.0f, 1.0f);
+    private void handleStorageClick(Player player, SpawnerData spawner, boolean playSound) {
+        // Refuse before opening: a refused open would already have closed this menu server-side.
+        if (plugin.getSpawnerStorageAction().isStorageInUseByOther(player, spawner)) {
+            messageService.sendMessage(player, "storage.in_use");
+            return;
+        }
+        Inventory pageInventory = spawnerStorageUI.createStorageInventory(player, spawner, 1, -1);
+        if (playSound) {
+            player.playSound(player.getLocation(), Sound.BLOCK_CHEST_OPEN, 1.0f, 1.0f);
+        }
         player.openInventory(pageInventory);
     }
 
     private void handleSpawnerInfoClick(Player player, SpawnerData spawner, ClickType clickType) {
-        if (isClickTooFrequent(player)) {
+        if (!plugin.getGuiButtonInteractionService().tryUseAntiSpam(player)) {
             return;
         }
 
-        // Determine which mode we're in based on shop integration
+        // With sell integration, left click sells the storage and collects EXP.
+        // Without it, the info button is display-only.
         boolean hasShopIntegration = plugin.hasSellIntegration() && player.hasPermission("smartspawner.sellall");
-
-        // Handle clicks based on shop integration mode
-        if (hasShopIntegration) {
-            // Standard mode: Left click for selling/XP, right click for stacker
-            if (clickType == ClickType.LEFT) {
-                // Collect EXP and sell items in storage
-                handleExpBottleClick(player, spawner, true);
-                handleSellAllItems(player, spawner);
-            } else if (clickType == ClickType.RIGHT) {
-                // Check stacker permission
-                if (!player.hasPermission("smartspawner.stack")) {
-                    messageService.sendMessage(player, "no_permission");
-                    return;
-                }
-
-                // Open stacker GUI
-                spawnerStackerUI.openStackerGui(player, spawner);
-                player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
-            }
-        } else {
-            // Check stacker permission
-            if (!player.hasPermission("smartspawner.stack")) {
-                messageService.sendMessage(player, "no_permission");
-                return;
-            }
-
-            // Open stacker GUI
-            spawnerStackerUI.openStackerGui(player, spawner);
-            player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
+        if (hasShopIntegration && clickType == ClickType.LEFT) {
+            handleExpBottleAcceptedClick(player, spawner, true);
+            handleSellAllItems(player, spawner, true);
         }
     }
 
-    private boolean isClickTooFrequent(Player player) {
-        long now = System.currentTimeMillis();
-        long last = lastInfoClickTime.getOrDefault(player.getUniqueId(), 0L);
-        lastInfoClickTime.put(player.getUniqueId(), now);
-        return (now - last) < 300; // 300ms threshold
+    private void handleSellAllItems(Player player, SpawnerData spawner, boolean playSound) {
+        handleSellAllItems(player, spawner, playSound, null, "click");
     }
 
-    @EventHandler
-    public void onPlayerQuit(PlayerQuitEvent event) {
-        lastInfoClickTime.remove(event.getPlayer().getUniqueId());
-    }
-
-    private void handleSellAllItems(Player player, SpawnerData spawner) {
+    private void handleSellAllItems(Player player, SpawnerData spawner, boolean playSound,
+                                    github.nighter.smartspawner.spawner.gui.layout.GuiButton sourceButton,
+                                    String sourceClickType) {
         if (!plugin.hasSellIntegration()) return;
 
         // Permission check
         if (!player.hasPermission("smartspawner.sellall")) {
-            messageService.sendMessage(player, "no_permission");
+            messageService.sendMessage(player, "command.no_permission");
             return;
         }
-        player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
-        spawnerSellManager.sellAllItems(player, spawner);
+
+        // Check if there are items to sell
+        if (spawner.getVirtualInventory().getUsedSlots() == 0) {
+            messageService.sendMessage(player, "storage.empty");
+            if (sourceButton != null) {
+                plugin.getGuiButtonInteractionService().playFailSound(
+                        player, sourceButton, sourceClickType);
+            }
+            return;
+        }
+
+        // Open confirmation GUI - from main menu, no exp collection
+        if (playSound) {
+            player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
+        }
+        plugin.getSpawnerSellConfirmUI().openSellConfirmGui(player, spawner,
+            github.nighter.smartspawner.spawner.gui.sell.SpawnerSellConfirmUI.PreviousGui.MAIN_MENU,
+                false, sourceButton, sourceClickType);
+    }
+
+    /**
+     * Collects XP from a spawner without navigating the player to any GUI.
+     * Used by the storage GUI so the player stays on the storage page after collecting.
+     * Returns {@code true} if XP was successfully collected.
+     */
+    public void collectExpForPlayer(Player player, SpawnerData spawner) {
+        tryCollectExpForPlayer(player, spawner);
+    }
+
+    public boolean tryCollectExpForPlayer(Player player, SpawnerData spawner) {
+        long exp = spawner.getSpawnerExp();
+        if (exp <= 0) {
+            messageService.sendMessage(player, "exp.none");
+            return false;
+        }
+
+        long initialExp = exp;
+        long expUsedForMending = 0;
+
+        if (Config.get().isAllowExpMending()) {
+            expUsedForMending = applyMendingFromExp(player, exp);
+            exp -= expUsedForMending;
+        }
+
+        if (auraSkills != null) {
+            giveAuraSkillsXp(player, spawner, initialExp);
+        }
+
+        if (exp > 0) {
+            if (SpawnerExpClaimEvent.getHandlerList().getRegisteredListeners().length != 0) {
+                SpawnerExpClaimEvent expClaimEvent = new SpawnerExpClaimEvent(player, spawner.getSpawnerLocation(), exp);
+                Bukkit.getPluginManager().callEvent(expClaimEvent);
+                if (expClaimEvent.isCancelled()) return false;
+                if (exp != expClaimEvent.getExpAmount()) exp = expClaimEvent.getExpAmount();
+            }
+            givePlayerExpInChunks(player, exp);
+        }
+
+        spawner.setSpawnerExp(0);
+        plugin.getSpawnerManager().markSpawnerModified(spawner.getSpawnerId());
+        spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
+
+        if (spawner.getSpawnerExp() < spawner.getMaxStoredExp()) {
+            if (spawner.getIsAtCapacity()) {
+                spawner.setIsAtCapacity(false);
+            }
+        }
+
+        sendExpCollectionMessage(player, initialExp, expUsedForMending);
+        return true;
     }
 
     public void handleExpBottleClick(Player player, SpawnerData spawner, boolean isSell) {
-        if (isClickTooFrequent(player) && !isSell) {
+        if (!plugin.getGuiButtonInteractionService().tryUseAntiSpam(player)) {
             return;
         }
+        handleExpBottleAcceptedClick(player, spawner, isSell);
+    }
 
-        int exp = spawner.getSpawnerExp();
+    public boolean handleExpBottleAcceptedClick(Player player, SpawnerData spawner, boolean isSell) {
+        long exp = spawner.getSpawnerExp();
 
         if (exp <= 0 && !isSell) {
-            messageService.sendMessage(player, "no_exp");
-            return;
-
+            messageService.sendMessage(player, "exp.none");
+            return false;
         }
 
-        int initialExp = exp;
-        int expUsedForMending = 0;
+        long initialExp = exp;
+        long expUsedForMending = 0;
 
         // Apply mending first if enabled
-        if (plugin.getConfig().getBoolean("spawner_properties.default.allow_exp_mending")) {
+        if (Config.get().isAllowExpMending()) {
             expUsedForMending = applyMendingFromExp(player, exp);
             exp -= expUsedForMending;
         }
@@ -300,28 +357,17 @@ public class SpawnerMenuAction implements Listener {
             if(SpawnerExpClaimEvent.getHandlerList().getRegisteredListeners().length != 0) {
                 SpawnerExpClaimEvent expClaimEvent = new SpawnerExpClaimEvent(player, spawner.getSpawnerLocation(), exp);
                 Bukkit.getPluginManager().callEvent(expClaimEvent);
-                if(expClaimEvent.isCancelled()) return;
+                if(expClaimEvent.isCancelled()) return false;
                 if(exp != expClaimEvent.getExpAmount()) exp = expClaimEvent.getExpAmount();
             }
-            player.giveExp(exp);
-            player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1.0f, 1.0f);
+            givePlayerExpInChunks(player, exp);
         }
 
         // Reset spawner exp and update menu
         spawner.setSpawnerExp(0);
         plugin.getSpawnerManager().markSpawnerModified(spawner.getSpawnerId());
-        
-        // Check if player is Bedrock and use appropriate menu
-        if (isBedrockPlayer(player)) {
-            if (plugin.getSpawnerMenuFormUI() != null) {
-                plugin.getSpawnerMenuFormUI().openSpawnerForm(player, spawner);
-            } else {
-                // Fallback to standard GUI if FormUI not available
-                spawnerMenuUI.openSpawnerMenu(player, spawner, true);
-            }
-        } else {
-            spawnerMenuUI.openSpawnerMenu(player, spawner, true);
-        }
+
+        spawnerMenuUI.openSpawnerMenu(player, spawner, true);
 
         // Update all viewers instead of just current player
         spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
@@ -335,14 +381,26 @@ public class SpawnerMenuAction implements Listener {
 
         // Send appropriate message based on exp distribution
         sendExpCollectionMessage(player, initialExp, expUsedForMending);
+        return initialExp > 0;
     }
 
-    private int applyMendingFromExp(Player player, int availableExp) {
+    private void playActionResult(Player player,
+                                  github.nighter.smartspawner.spawner.gui.layout.GuiButton button,
+                                  String clickType,
+                                  boolean success) {
+        if (success) {
+            plugin.getGuiButtonInteractionService().playSuccessSound(player, button, clickType);
+        } else {
+            plugin.getGuiButtonInteractionService().playFailSound(player, button, clickType);
+        }
+    }
+
+    private long applyMendingFromExp(Player player, long availableExp) {
         if (availableExp <= 0) {
             return 0;
         }
 
-        int expUsed = 0;
+        long expUsed = 0;
         PlayerInventory inventory = player.getInventory();
         List<ItemStack> itemsToCheck = Arrays.asList(
                 inventory.getItemInMainHand(),
@@ -369,19 +427,19 @@ public class SpawnerMenuAction implements Listener {
 
             // Calculate repair amount based on available exp
             int damage = damageable.getDamage();
-            int durabilityToRepair = Math.min(damage, availableExp * 2);
-            int expNeeded = (durabilityToRepair + 1) / 2; // Round up for partial repairs
+            long durabilityToRepair = Math.min(damage, availableExp * 2);
+            long expNeeded = (durabilityToRepair + 1) / 2; // Round up for partial repairs
 
             if (expNeeded <= 0) {
                 continue;
             }
 
             // Apply repair and track exp usage
-            int actualExpUsed = Math.min(expNeeded, availableExp);
-            int actualRepair = actualExpUsed * 2;
+            long actualExpUsed = Math.min(expNeeded, availableExp);
+            long actualRepair = actualExpUsed * 2;
 
             // Ensure damage value does not go negative
-            int newDamage = Math.max(0, damage - actualRepair);
+            int newDamage = (int) Math.max(0L, damage - actualRepair);
 
             Damageable meta = (Damageable) item.getItemMeta();
             meta.setDamage(newDamage);
@@ -398,23 +456,77 @@ public class SpawnerMenuAction implements Listener {
         return expUsed;
     }
 
-    private void sendExpCollectionMessage(Player player, int totalExp, int mendingExp) {
+    /**
+     * Collects exp from the spawner silently (without sending a message to the player).
+     * Used by the sell_and_exp flow so the caller can send a single combined sell+exp message.
+     *
+     * @return long[] { initialExp, expUsedForMending }, where initialExp == 0 means no exp was collected.
+     */
+    public long[] collectExpSilently(Player player, SpawnerData spawner) {
+        long exp = spawner.getSpawnerExp();
+        if (exp <= 0) {
+            return new long[]{0, 0};
+        }
+
+        long initialExp = exp;
+        long expUsedForMending = 0;
+
+        // Apply mending first if enabled
+        if (Config.get().isAllowExpMending()) {
+            expUsedForMending = applyMendingFromExp(player, exp);
+            exp -= expUsedForMending;
+        }
+
+        // Give AuraSkills XP if integration is enabled
+        if (auraSkills != null) {
+            giveAuraSkillsXp(player, spawner, initialExp);
+        }
+
+        // Give remaining exp to player
+        if (exp > 0) {
+            if (SpawnerExpClaimEvent.getHandlerList().getRegisteredListeners().length != 0) {
+                SpawnerExpClaimEvent expClaimEvent = new SpawnerExpClaimEvent(player, spawner.getSpawnerLocation(), exp);
+                Bukkit.getPluginManager().callEvent(expClaimEvent);
+                if (expClaimEvent.isCancelled()) return new long[]{0, 0};
+                if (exp != expClaimEvent.getExpAmount()) exp = expClaimEvent.getExpAmount();
+            }
+            givePlayerExpInChunks(player, exp);
+        }
+
+        // Reset spawner exp and mark modified
+        spawner.setSpawnerExp(0);
+        plugin.getSpawnerManager().markSpawnerModified(spawner.getSpawnerId());
+
+        // Update all viewers
+        spawnerGuiViewManager.updateSpawnerMenuViewers(spawner);
+
+        // Update spawner capacity status
+        if (spawner.getSpawnerExp() < spawner.getMaxStoredExp()) {
+            if (spawner.getIsAtCapacity()) {
+                spawner.setIsAtCapacity(false);
+            }
+        }
+
+        return new long[]{initialExp, expUsedForMending};
+    }
+
+    private void sendExpCollectionMessage(Player player, long totalExp, long mendingExp) {
         Map<String, String> placeholders = new HashMap<>();
 
         if (mendingExp > 0) {
-            int remainingExp = totalExp - mendingExp;
+            long remainingExp = totalExp - mendingExp;
             placeholders.put("exp_mending", languageManager.formatNumber(mendingExp));
             placeholders.put("exp", languageManager.formatNumber(remainingExp));
-            messageService.sendMessage(player, "exp_collected_with_mending", placeholders);
+            messageService.sendMessage(player, "exp.collected_mending", placeholders);
         } else {
             if (totalExp > 0) {
                 placeholders.put("exp", plugin.getLanguageManager().formatNumber(totalExp));
-                messageService.sendMessage(player, "exp_collected", placeholders);
+                messageService.sendMessage(player, "exp.collected", placeholders);
             }
         }
     }
 
-    private void giveAuraSkillsXp(Player player, SpawnerData spawner, int totalExp) {
+    private void giveAuraSkillsXp(Player player, SpawnerData spawner, long totalExp) {
         try {
             if (auraSkills == null || !auraSkills.isEnabled()) {
                 return;
@@ -423,24 +535,30 @@ public class SpawnerMenuAction implements Listener {
             // Get the entity type from the spawner
             EntityType entityType = spawner.getEntityType();
             if (entityType == null) {
-                plugin.debug("Could not determine entity type for spawner at " + spawner.getSpawnerLocation());
                 return;
             }
 
             // Give skill XP based on the entity type and exp amount
-            auraSkills.giveSkillXp(player, entityType, totalExp);
+            auraSkills.giveSkillXp(player, entityType, clampLongToInt(totalExp));
 
         } catch (Exception e) {
             plugin.getLogger().warning("Error giving AuraSkills XP: " + e.getMessage());
-            plugin.debug("AuraSkills integration error: " + e.toString());
         }
     }
 
-    private boolean isBedrockPlayer(Player player) {
-        if (plugin.getIntegrationManager() == null || 
-            plugin.getIntegrationManager().getFloodgateHook() == null) {
-            return false;
+    private void givePlayerExpInChunks(Player player, long totalExp) {
+        long remaining = totalExp;
+        while (remaining > 0) {
+            int grant = clampLongToInt(Math.min(remaining, Integer.MAX_VALUE));
+            player.giveExp(grant);
+            remaining -= grant;
         }
-        return plugin.getIntegrationManager().getFloodgateHook().isBedrockPlayer(player);
+    }
+
+    private int clampLongToInt(long value) {
+        if (value <= 0) {
+            return 0;
+        }
+        return (int) Math.min(value, Integer.MAX_VALUE);
     }
 }
